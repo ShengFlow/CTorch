@@ -61,17 +61,6 @@ void integrate(const MLPDynamics &dyn, const double *z0, const double *par,
     }
 }
 
-/// 损失 = Σ_s w_s · z_s
-double loss_of(const MLPDynamics &dyn, const double *z0, const double *par,
-               const double *u_all, std::size_t steps, double h,
-               const std::vector<double> &w) {
-    std::vector<double> traj;
-    integrate(dyn, z0, par, u_all, steps, h, traj);
-    double L = 0.0;
-    for (std::size_t i = 0; i < traj.size(); ++i) L += w[i] * traj[i];
-    return L;
-}
-
 /**
  * @brief 伴随反向：用 MLPDynamics::vjp 走纯反向模式递推
  *
@@ -180,67 +169,57 @@ int main() {
     for (std::size_t i = 0; i < traj.size(); ++i) L += w[i] * traj[i];
     adjoint(dyn, par, traj, u_all, steps, h, w, gpar, gz0);
 
-    // 有限差分校验（全部参数 + 初状态）
-    const double eps = 1e-4;   // loss 量级 ~2600 时 1e-6 会被舍入误差主导（已用 eps 扫描确认）
-    double max_rel = 0.0;
-    std::size_t worst = 0;
-    std::vector<double> p2 = par;
-    for (std::size_t k = 0; k < npar; ++k) {
-        p2 = par; p2[k] += eps;
-        double lp = loss_of(dyn, z0.data(), p2.data(), u_all.data(), steps, h, w);
-        p2[k] = par[k] - eps;
-        double lm = loss_of(dyn, z0.data(), p2.data(), u_all.data(), steps, h, w);
-        double fd = (lp - lm) / (2 * eps);
-        double rel = std::abs(fd - gpar[k]) / (std::abs(fd) > 1e-9 ? std::abs(fd) : 1.0);
-        if (rel > max_rel) { max_rel = rel; worst = k; }
-    }
-    for (std::size_t i = 0; i < n; ++i) {
-        auto z = z0; z[i] += eps;
-        double lp = loss_of(dyn, z.data(), par.data(), u_all.data(), steps, h, w);
-        auto zm = z0; zm[i] -= eps;
-        double lm = loss_of(dyn, zm.data(), par.data(), u_all.data(), steps, h, w);
-        double fd = (lp - lm) / (2 * eps);
-        double rel = std::abs(fd - gz0[i]) / (std::abs(fd) > 1e-9 ? std::abs(fd) : 1.0);
-        max_rel = std::max(max_rel, rel);
+    // 全部参数和初状态用同一个四阶中心差分。先对轨迹作差，避免
+    // 两个大损失相减，再用 Richardson 外推消去二阶截断误差。
+    // libstdc++ 的种子 42 在 A[2,2] 处二阶差分误差随步长减半而降至 1/4。
+    constexpr double eps = 1e-4;
+    auto p = par, z = z0;
+    std::vector<double> plus, minus;
+    auto central = [&](std::size_t k, double delta) {
+        double &v = k < npar ? p[k] : z[k - npar];
+        const double base = v;
+        v = base + delta;
+        integrate(dyn, z.data(), p.data(), u_all.data(), steps, h, plus);
+        v = base - delta;
+        integrate(dyn, z.data(), p.data(), u_all.data(), steps, h, minus);
+        v = base;
+        long double diff = 0;
+        for (std::size_t i = 0; i < w.size(); ++i)
+            diff += w[i] * (static_cast<long double>(plus[i]) - minus[i]);
+        return static_cast<double>(diff / (2 * delta));
+    };
+    auto analytic = [&](std::size_t k) { return k < npar ? gpar[k] : gz0[k - npar]; };
+    auto relative = [](double fd, double g) {
+        return std::abs(fd - g) / (std::abs(fd) > 1e-9 ? std::abs(fd) : 1.0);
+    };
+    std::vector<double> errors(npar + n);
+    for (std::size_t k = 0; k < errors.size(); ++k) {
+        const double fine = central(k, eps);
+        const double coarse = central(k, 2 * eps);
+        const double fd = (4 * fine - coarse) / 3;
+        errors[k] = relative(fd, analytic(k));
+        if (!std::isfinite(L) || !std::isfinite(errors[k])) {
+            std::fprintf(stderr, "Nonfinite loss or gradient at coordinate %zu\n", k);
+            return 1;
+        }
     }
 
-    // 分组定位误差来源
-    {
-        const char *names[] = {"W2","b2","W1","b1","A","B"};
-        std::size_t offs[] = {dyn.off_W2(), dyn.off_b2(), dyn.off_W1(),
-                              dyn.off_b1(), dyn.off_A(), dyn.off_B()};
-        std::size_t sizes[] = {n*H, n, H*dyn.d, H, n*n, n*m};
-        for (int gi = 0; gi < 6; ++gi) {
-            double gmax = 0.0;
-            for (std::size_t k = offs[gi]; k < offs[gi] + sizes[gi]; ++k) {
-                p2 = par; p2[k] += eps;
-                double lp = loss_of(dyn, z0.data(), p2.data(), u_all.data(), steps, h, w);
-                p2[k] = par[k] - eps;
-                double lm = loss_of(dyn, z0.data(), p2.data(), u_all.data(), steps, h, w);
-                double fd = (lp - lm) / (2 * eps);
-                double rel = std::abs(fd - gpar[k]) / (std::abs(fd) > 1e-9 ? std::abs(fd) : 1.0);
-                gmax = std::max(gmax, rel);
-            }
-            std::printf("  %-3s max_rel = %.3e\n", names[gi], gmax);
-        }
+    const char *names[] = {"W2","b2","W1","b1","A","B","z0"};
+    const std::size_t offs[] = {dyn.off_W2(), dyn.off_b2(), dyn.off_W1(),
+                                dyn.off_b1(), dyn.off_A(), dyn.off_B(), npar, npar + n};
+    for (std::size_t gi = 0; gi < 7; ++gi) {
+        const auto first = errors.begin() + offs[gi], last = errors.begin() + offs[gi + 1];
+        std::printf("  %-3s max_rel = %.3e\n", names[gi], *std::max_element(first, last));
     }
-    // eps 扫描：区分"公式错"与"有限差分噪声"
-    // 若误差随 eps 减小先降后升 → 是差分噪声；若单调增 → 公式错
-    std::printf("  eps 扫描（参数 #223）:\n");
-    {
-        const std::size_t k = 223;  // 上一轮最差的参数
-        double fdv[4]; double epss[4] = {1e-4, 1e-5, 1e-6, 1e-7};
-        for (int e = 0; e < 4; ++e) {
-            double ee = epss[e];
-            p2 = par; p2[k] += ee;
-            double lp = loss_of(dyn, z0.data(), p2.data(), u_all.data(), steps, h, w);
-            p2[k] = par[k] - ee;
-            double lm = loss_of(dyn, z0.data(), p2.data(), u_all.data(), steps, h, w);
-            fdv[e] = (lp - lm) / (2 * ee);
-            double rel = std::abs(fdv[e] - gpar[k]) / (std::abs(fdv[e]) > 1e-9 ? std::abs(fdv[e]) : 1.0);
-            std::printf("    eps=%.0e  fd=%.12f  伴随=%.12f  相对差=%.2e\n",
-                        ee, fdv[e], gpar[k], rel);
-        }
+    const auto it = std::max_element(errors.begin(), errors.end());
+    const double max_rel = *it;
+    const std::size_t worst = it - errors.begin();
+    std::printf("  二阶差分扫描（%s #%zu）:\n", worst < npar ? "参数" : "初状态",
+                worst < npar ? worst : worst - npar);
+    for (double delta : {2 * eps, eps, eps / 2, eps / 4}) {
+        const double fd = central(worst, delta);
+        std::printf("    eps=%.2e  fd=%.12f  伴随=%.12f  相对差=%.2e\n",
+                    delta, fd, analytic(worst), relative(fd, analytic(worst)));
     }
     // 梯度覆盖检查：每个参数是否都收到非零梯度
     {
@@ -253,7 +232,7 @@ int main() {
         if (nz != npar) std::printf("  ⚠ 有参数梯度为零，需排查\n");
     }
     std::printf("loss = %.12f\n", L);
-    std::printf("参数梯度最大相对差 = %.3e (最差参数 #%zu)  初状态梯度也一并校验\n",
+    std::printf("参数与初状态梯度最大相对差 = %.3e (坐标 #%zu)\n",
                 max_rel, worst);
     std::printf("%s\n", max_rel < 1e-6 ? "✅ MLP 融合 VJP 正确" : "❌ 不一致");
 

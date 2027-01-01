@@ -1514,6 +1514,13 @@ if(TEST_ENABLED)
         target_link_libraries(test_rk4_${_rk4} PRIVATE CTorch)
         ct_runtime_test(rk4_${_rk4} test_rk4_${_rk4})
     endforeach()
+    # Keep the finite-difference oracle and its nonfinite check valid even
+    # when production kernels are built with fast-math.
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(test_rk4_mlp PRIVATE -fno-fast-math -ffp-contract=off)
+    elseif(MSVC)
+        target_compile_options(test_rk4_mlp PRIVATE /fp:strict)
+    endif()
     ct_runtime_test(rk4_node test_rk4_node)
     ct_runtime_test(rk4_integration test_rk4_integration)
 endif()
