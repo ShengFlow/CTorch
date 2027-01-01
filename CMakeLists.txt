@@ -176,6 +176,7 @@ set(CT-Core
         # [Fix] v0.5.2 Linux build: Metal/MPS .mm 文件 macOS 专属, 下面 if(APPLE) 块条件添加
         # (DTK clang 17 不支持 Objective-C runtime, 编 .mm 会失败)
         src/DeviceAllocator/AllocatorManager.cpp
+        src/ode/rk4_node.cpp   # [CT-PERF-05] 可微分 RK4 原生节点
 )
 
 # ==================================================================
@@ -973,6 +974,28 @@ target_link_libraries(bench_subgraph_roi PRIVATE CTorch)
 target_include_directories(bench_subgraph_roi PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 
 add_executable(bench_auto_c3 src/tests/standalone/bench_auto_c3.cpp)
+
+# [RM-08a 审计] 可微分 RK4 训练基准（临时加入，审计后可移除）
+add_executable(bench_rk4_train src/tests/standalone/bench_rk4_train.cpp)
+target_link_libraries(bench_rk4_train PRIVATE CTorch)
+target_include_directories(bench_rk4_train PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+
+add_executable(bench_perf02 src/tests/standalone/bench_perf02.cpp)
+target_link_libraries(bench_perf02 PRIVATE CTorch)
+target_include_directories(bench_perf02 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+
+# [CT-PERF-05] RK4 原生 AutoGrad 节点验证与基准
+add_executable(test_rk4_node src/tests/standalone/test_rk4_node.cpp)
+target_link_libraries(test_rk4_node PRIVATE CTorch)
+target_include_directories(test_rk4_node PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/src/tests/standalone)
+
+add_executable(bench_three_way src/tests/standalone/bench_three_way.cpp)
+target_link_libraries(bench_three_way PRIVATE CTorch)
+target_include_directories(bench_three_way PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/src/tests/standalone)
+
+add_executable(test_rk4_integration src/tests/standalone/test_rk4_integration.cpp)
+target_link_libraries(test_rk4_integration PRIVATE CTorch)
+target_include_directories(test_rk4_integration PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/src/tests/standalone)
 target_link_libraries(bench_auto_c3 PRIVATE CTorch)
 target_include_directories(bench_auto_c3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 
@@ -1397,8 +1420,12 @@ if (${TEST_ENABLED})
     foreach (TEST ${TESTS_TO_BUILD})
         get_filename_component(TEST_NAME ${TEST} NAME_WE)
         # 每个测试文件自带 main()，不再向其注入 test_rng.cpp（曾导致 _main 重复）
-        add_executable(${TEST_NAME} ${TEST})
-        target_link_libraries(${TEST_NAME} PRIVATE CTorch gtest gtest_main)
+        # 若同名目标已被前面的显式 add_executable 注册（units/C3 的 12 个），
+        # 只补 add_test，不重复创建目标（修复 fresh configure duplicate target）。
+        if (NOT TARGET ${TEST_NAME})
+            add_executable(${TEST_NAME} ${TEST})
+            target_link_libraries(${TEST_NAME} PRIVATE CTorch gtest gtest_main)
+        endif ()
         add_test(NAME ${TEST_NAME} COMMAND ${TEST_NAME})
     endforeach ()
 
@@ -1409,3 +1436,16 @@ if (${TEST_ENABLED})
             COMMAND ${CMAKE_COMMAND} -E echo "${TESTS_TO_BUILD}"
             COMMENT "To show the chosen tests")
 endif ()
+
+# [MISSION-02] DS baseline harness W1-W7
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/tests/standalone/bench_m02.cpp)
+    add_executable(bench_m02 src/tests/standalone/bench_m02.cpp)
+    target_link_libraries(bench_m02 PRIVATE CTorch)
+    target_include_directories(bench_m02 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+endif()
+
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/tests/standalone/probe_m02.cpp)
+    add_executable(probe_m02 src/tests/standalone/probe_m02.cpp)
+    target_link_libraries(probe_m02 PRIVATE CTorch)
+    target_include_directories(probe_m02 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+endif()
