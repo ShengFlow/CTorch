@@ -16,7 +16,7 @@ ReshapeNode::ReshapeNode(std::vector<std::size_t> input_shape,
 
 std::vector<GradPack> ReshapeNode::backward(const std::vector<Tensor>& downStreamGrads) {
     std::vector<GradPack> ret;
-    if (downStreamGrads.empty() || _upStreamNodes.empty() || _input_shape.empty()) {
+    if (downStreamGrads.empty() || _upStreamNodes.empty()) {
         return ret;
     }
 

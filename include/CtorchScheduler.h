@@ -20,6 +20,7 @@
 #include "Tensor.h"
 #include "./../src/kernels/kernels.h"
 #ifndef CT_DISABLE_C3
+#include "C3/C3RuntimeStats.h"
 #include "C3/C3Config.h"
 #include "C3/C3KernelRegistry.h"
 #include "C3/C3HotPathManager.h"
@@ -548,6 +549,9 @@ public:
             dbg_cnt++;
         }
 #endif
+        #ifndef CT_DISABLE_C3
+        const auto eager_start = ct::c3::runtime::now();
+        #endif
         Tensor result;
 #ifdef CT_PROFILE_PERF
         {
@@ -569,6 +573,10 @@ public:
         // [DEPRECATED] 融合 trace 记录已被移除，由区域融合替代
 
         #ifndef CT_DISABLE_C3
+        const auto eager_end = ct::c3::runtime::now();
+        ct::c3::runtime::eager(int(OpType), c3_attemptable,
+            ct::c3::runtime::tracing() ? ct::c3::C3KernelRegistry::computeFastHash(
+                OpType, target_dev, a.shape(), b.shape()) : 0, eager_start, eager_end);
         // 记录到区域融合 trace + 同步更新 prewalk_cache_
         {
             std::lock_guard<std::mutex> lk(region_trace_mutex_);
@@ -719,11 +727,18 @@ public:
             dbg_unary_cnt++;
         }
 #endif
+        #ifndef CT_DISABLE_C3
+        const auto eager_start = ct::c3::runtime::now();
+        #endif
         Tensor result = func(a);
 
         // [DEPRECATED] 融合 trace 记录已被移除，由区域融合替代
 
         #ifndef CT_DISABLE_C3
+        const auto eager_end = ct::c3::runtime::now();
+        ct::c3::runtime::eager(int(OpType), c3_attemptable_u,
+            ct::c3::runtime::tracing() ? ct::c3::C3KernelRegistry::computeFastHash(
+                OpType, target_dev, a.shape(), {}) : 0, eager_start, eager_end);
         // 记录到区域融合 trace + 同步更新 prewalk_cache_
         {
             std::lock_guard<std::mutex> lk(region_trace_mutex_);

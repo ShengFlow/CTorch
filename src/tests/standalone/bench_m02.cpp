@@ -1,3 +1,6 @@
+#ifndef CT_DISABLE_C3
+#include "C3/C3Cleanup.h"
+#endif
 // bench_m02.cpp — CTorch Mission 02 基线负载 W1–W7（DS 编写）
 // 用法: bench_m02 <W> <size> <iters> [warmup=5] [settle_ms=800]
 //   W1 逐元素长链（8×(mul+add+tanh)），size = numel
@@ -103,19 +106,44 @@ struct W4 {
         W1.requires_grad(true); W2.requires_grad(true);
         b1.requires_grad(true); b2.requires_grad(true);
     }
-    double step(bool backward) {
-        if (backward) {
-            W1.zero_grad(); W2.zero_grad(); b1.zero_grad(); b2.zero_grad();
-        }
+    double forward_ms=0, backward_ms=0;
+    unsigned epoch=0;
+    double step() {
+        constexpr float lr=0.025f;
+        Tensor* params[]={&W1,&b1,&W2,&b2};
+        for(auto* p:params) p->zero_grad();
+        double start=now_ms();
         Tensor h = (X.matmul(W1) + b1.broadcast_to({B, H})).tanh();
         Tensor y = h.matmul(W2) + b2.broadcast_to({B, O});
-        if (backward) {
-            Tensor d = y + target * -1.0f;
-            Tensor l = (d * d).mean();
-            AutoGrad::backward(l.getRelatedNode(), false);
-            return l.data_read<float>()[0];
+        Tensor d = y + target * -1.0f;
+        Tensor l = (d * d).mean();
+        const float loss=l.data_read<float>()[0];
+        double mid=now_ms();
+        AutoGrad::backward(l.getRelatedNode(), false);
+        double end=now_ms();
+        forward_ms=mid-start;
+        backward_ms=end-mid;
+        const bool audit=std::getenv("M02_W4_AUDIT")!=nullptr;
+        if(audit) printf("STEP %u %.9g\n",epoch,loss);
+        int id=0;
+        for(auto* p:params) {
+            auto grad=p->grad().contiguous();
+            if(grad.shape()!=p->shape() || !grad.data_read<float>())
+                throw std::runtime_error("W4 missing gradient");
+            auto* data=p->data_write<float>();
+            auto* g=grad.data_read<float>();
+            bool changed=false;
+            for(size_t i=0;i<p->numel();++i) {
+                float old=data[i];
+                data[i]-=lr*g[i];
+                changed |= data[i]!=old;
+                if(audit) printf("PARAM %d %zu %.9g %.9g %.9g\n",id,i,old,g[i],data[i]);
+            }
+            if(audit && !changed) throw std::runtime_error("W4 parameter unchanged");
+            ++id;
         }
-        return y.data_read<float>()[0];
+        ++epoch;
+        return loss;
     }
 };
 
@@ -221,6 +249,9 @@ C3Snap snap() {
 }  // namespace
 
 int main(int argc, char **argv) {
+#ifndef CT_DISABLE_C3
+    ct::c3::ProcessSession session;
+#endif
     if (argc < 4) {
         std::fprintf(stderr, "usage: %s <W1..W7> <size> <iters> [warmup=5] [settle_ms=800]\n", argv[0]);
         return 2;
@@ -260,7 +291,7 @@ int main(int argc, char **argv) {
             case '1': { Tensor o = w1_forward(x1, 8); return (double)o.data_read<float>()[0]; }
             case '2': { Tensor o = w2->forward(); return (double)o.data_read<float>()[0]; }
             case '3': { Tensor o = w3->forward(); return (double)o.data_read<float>()[0]; }
-            case '4': { return w4->step(true); }
+            case '4': { return w4->step(); }
             case '5': { Tensor o = w5_forward(z0, kk, uu, w5_steps, dt); return (double)o.data_read<float>()[0]; }
             case '6': { Tensor o = w6->forward(w6_steps, dt); return (double)o.data_read<float>()[0]; }
             case '7': { w7->forward(w6_steps, 0.05); return 0.0; }
@@ -279,11 +310,13 @@ int main(int argc, char **argv) {
 
     std::vector<double> ts;
     ts.reserve(iters);
+    double fwd=0, bwd=0;
     double ck = 0;
     for (int i = 0; i < iters; ++i) {
         double t0 = now_ms();
         ck += run_once();
         ts.push_back(now_ms() - t0);
+        if(w4) { fwd+=w4->forward_ms; bwd+=w4->backward_ms; }
     }
     C3Snap s2 = snap();
     (void)cksum; (void)ck; (void)s2;
@@ -300,11 +333,12 @@ int main(int argc, char **argv) {
     std::printf(
         "{\"workload\":\"%s\",\"size\":%zu,\"iters\":%d,\"warmup\":%d,\"settle_ms\":%d,"
         "\"first_ms\":%.4f,\"mean_ms\":%.4f,\"median_ms\":%.4f,\"min_ms\":%.4f,\"max_ms\":%.4f,\"p90_ms\":%.4f,"
+        "\"forward_mean_ms\":%.7f,\"backward_mean_ms\":%.7f,\"checksum\":%.9g,"
         "\"c3\":{\"capture\":%zu,\"compile\":%zu,\"cache_hit\":%zu,\"cache_miss\":%zu,"
         "\"fusion_compile\":%zu,\"fusion_hit\":%zu,\"fusion_miss\":%zu,\"mimo_compile\":%zu,\"mimo_hit\":%zu,"
         "\"bwd_attempt\":%zu,\"bwd_c3\":%zu,\"bwd_fallback\":%zu}}\n",
         W.c_str(), size, iters, warmup, settle_ms,
-        first_ms, mean, med, mn, mx, p90,
+        first_ms, mean, med, mn, mx, p90, fwd/iters, bwd/iters, ck,
         s1.capture - s0.capture, s1.compile - s0.compile, s1.hit - s0.hit, s1.miss - s0.miss,
         s1.fuse_c - s0.fuse_c, s1.fuse_h - s0.fuse_h, s1.fusion_miss - s0.fusion_miss,
         s1.mimo_c - s0.mimo_c, s1.mimo_h - s0.mimo_h,

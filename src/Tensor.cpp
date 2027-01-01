@@ -1,3 +1,5 @@
+#include <optional>
+#include "AutoGrad/Nodes/BroadcastUtils.h"
 /**
  * @file Tensor.cpp
  * @brief 张量类的实现
@@ -799,13 +801,28 @@ Tensor Tensor::concat(const Tensor &other, int dim) const {
  * @throw CtorchError 如果广播目标形状为空
  * @throw CtorchError 如果广播形状不兼容
  */
+namespace {
+class BroadcastNode final : public Node {
+public:
+    using Node::Node;
+    std::vector<GradPack> backward(const std::vector<Tensor>& grads) override {
+        if (grads.empty()) return {};
+        const auto& shape = _inputs.front().shape();
+        auto g = grads.front().contiguous();
+        const auto axes = ctorch::autograd::compute_broadcast_reduce_dims(shape, g.shape());
+        if (!axes.empty()) g = g.sum(axes, true);
+        return {GradPack{_upStreamNodes.front(), {g.reshapeNoGrad(shape)}, 0}};
+    }
+};
+} // namespace
+
 Tensor Tensor::broadcast_to(const std::vector<size_t> &shape) const {
     // 实现标准的NumPy风格广播规则
 
     // 步骤1：检查输入形状是否有效
-    if (shape.empty()) {
-        // 目标形状为空，返回标量张量
-        return *this;
+    if (shape.size() < _shape.size()) {
+        CtorchError::throwException(ErrorPlatform::kGENERAL, ErrorType::DIMENSION,
+                                    "broadcast_to cannot discard input dimensions");
     }
 
     // 步骤2：计算广播后的形状和当前张量的扩展形状
@@ -842,9 +859,10 @@ Tensor Tensor::broadcast_to(const std::vector<size_t> &shape) const {
         }
     }
 
-    if (!is_contiguous() || _storage_offset != 0 || _lazy) {
-        return contiguous().broadcast_to(shape);
-    }
+    // Materialize the source only for data access. Keep the edge to the original view.
+    std::optional<Tensor> dense;
+    if (!is_contiguous() || _storage_offset != 0 || _lazy) dense.emplace(contiguous());
+    const Tensor& src = dense ? *dense : *this;
 
     Tensor result(ShapeTag{}, shape, _dtype, _device);
 
@@ -859,9 +877,9 @@ Tensor Tensor::broadcast_to(const std::vector<size_t> &shape) const {
 
     if (src_numel == 1) {
         size_t elem_size       = dtypeSize(_dtype);
-        size_t src_byte_offset = checked_mul(_storage_offset, elem_size,
+        size_t src_byte_offset = checked_mul(src._storage_offset, elem_size,
                                              "Tensor broadcast_to source byte offset overflow");
-        const char *src_ptr    = _storage.data<char>() + src_byte_offset;
+        const char *src_ptr    = src._storage.data<char>() + src_byte_offset;
         char *dst_ptr          = result._storage.data<char>();
         for (size_t i = 0; i < dst_numel; ++i) {
             std::memcpy(dst_ptr + i * elem_size, src_ptr, elem_size);
@@ -887,9 +905,9 @@ Tensor Tensor::broadcast_to(const std::vector<size_t> &shape) const {
         }
 
         size_t elem_size       = dtypeSize(_dtype);
-        size_t src_byte_offset = checked_mul(_storage_offset, elem_size,
+        size_t src_byte_offset = checked_mul(src._storage_offset, elem_size,
                                              "Tensor broadcast_to source byte offset overflow");
-        const char *src_base   = _storage.data<char>() + src_byte_offset;
+        const char *src_base   = src._storage.data<char>() + src_byte_offset;
         char *dst_base         = result._storage.data<char>();
 
         for (size_t i = 0; i < dst_numel; ++i) {
@@ -924,6 +942,18 @@ Tensor Tensor::broadcast_to(const std::vector<size_t> &shape) const {
         }
     }
 
+    if (AutoGrad::EnableGrad && requires_grad()) {
+        auto& arena = Arena::getInstance();
+        if (!getRelatedNode()) setRelatedNode(arena.invoke<GradAccumulator>(getWeakPtr()));
+        result.requires_grad(true);
+        auto owner = std::make_shared<Tensor>(result);
+        auto node = arena.invoke<BroadcastNode>(
+            std::vector<std::shared_ptr<Node>>{getRelatedNode()},
+            std::vector<Tensor>{*this}, std::weak_ptr<Tensor>(owner));
+        getRelatedNode()->increase();
+        result.setRelatedNode(node);
+        node->setResultOwner(owner);
+    }
     return result;
 }
 
