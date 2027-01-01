@@ -1,4 +1,5 @@
 #include "../../kernels/CPU/StableReduce.h"
+#include "kernels/SIMDMath.h"
 #include "Tensor.h"
 #include "AutoGrad.h"
 #ifndef CT_DISABLE_C3
@@ -15,6 +16,23 @@
 using namespace ctorch::kernels::cpu;
 static void require(bool value) {
     if(!value)throw std::runtime_error("precision regression");
+}
+
+static void tanhSpecialValues() {
+    // Exercise mixed SIMD lanes and the scalar tail independently of C3.
+    constexpr uint32_t inputs[] = {0x7fc00023u, 0x7f800000u, 0xff800000u, 0xffc00032u,
+                                   0x7f7fffffu, 0xff7fffffu, 0x3e800000u, 0xbf800000u};
+    float x[35], y[35];
+    for (size_t offset = 0; offset < 8; ++offset) {
+        for (size_t i = 0; i < 35; ++i)
+            x[i] = std::bit_cast<float>(inputs[(i + offset) % 8]);
+        ct::kernels::simd::vtanh(x, y, 35);
+        for (size_t i = 0; i < 35; ++i) {
+            if (std::isnan(x[i])) require(std::isnan(y[i]));
+            else if (std::abs(x[i]) >= 10.f) require(y[i] == std::copysign(1.f, x[i]));
+            else require(std::abs(y[i] - std::tanh(x[i])) < 1e-5f);
+        }
+    }
 }
 
 static void dot() {
@@ -99,6 +117,6 @@ int main() {
     ct::c3::ProcessSession guard;
 #endif
     AutoGrad::EnableGrad=true;
-    dot();columns();scalarAdd();
-    std::puts("PASS dot, blocked column reductions and scalar Add with gradient");
+    tanhSpecialValues();dot();columns();scalarAdd();
+    std::puts("PASS SIMD tanh, dot, blocked column reductions and scalar Add with gradient");
 }

@@ -126,11 +126,12 @@ __m256 log256_ps(__m256 x) {
 }
 
 __m256 tanh256_ps(__m256 x) {
-    // 避免 u→0 时 (1 - e^(-u))/(1 + e^(-u)) 的精度损失
-    //   - |x| < 4.0：使用 Padé [5/4]
-    //   - |x| >= 4.0：使用 exp 公式
-
-    __m256 x_abs = _mm256_andnot_ps(_mm256_set1_ps(-0.0f), x);
+    // MINPS(NaN, limit) returns limit. Classify the original bits even
+    // under fast-math, and bound both approximations before squaring.
+    const __m256i mag = _mm256_and_si256(_mm256_castps_si256(x), _mm256_set1_epi32(0x7fffffff));
+    const __m256i limit = _mm256_castps_si256(_mm256_set1_ps(10.0f));
+    const __m256i bounded = _mm256_min_epi32(mag, limit);
+    const __m256 x_abs = _mm256_castsi256_ps(bounded);
 
     // Padé [5/4] 路径：y = x * (945 + 105*x² + x⁴) / (945 + 420*x² + 15*x⁴)
     __m256 x2 = _mm256_mul_ps(x_abs, x_abs);
@@ -144,7 +145,7 @@ __m256 tanh256_ps(__m256 x) {
     __m256 pade = _mm256_div_ps(_mm256_mul_ps(x_abs, num), den);
 
     // exp 公式路径
-    __m256 two_x = _mm256_min_ps(_mm256_add_ps(x_abs, x_abs), _mm256_set1_ps(20.0f));
+    __m256 two_x = _mm256_add_ps(x_abs, x_abs);
     __m256 exp_neg_2x = exp256_ps(_mm256_sub_ps(_mm256_setzero_ps(), two_x));
     __m256 exp_result = _mm256_div_ps(
         _mm256_sub_ps(_mm256_set1_ps(1.0f), exp_neg_2x),
@@ -153,6 +154,14 @@ __m256 tanh256_ps(__m256 x) {
     // 根据 |x| 选择（与 NEON 路径同步：|x| < 1.0 用 Padé，更大用 exp）
     __m256 use_pade = _mm256_cmp_ps(x_abs, _mm256_set1_ps(1.0f), _CMP_LT_OQ);
     __m256 tanh_abs = _mm256_blendv_ps(exp_result, pade, use_pade);
+
+    // tanh(10) rounds to 1 in float32. Approximate reciprocal division
+    // may miss it by one ULP even for infinity. Restore NaN payloads last.
+    const __m256 saturated = _mm256_castsi256_ps(_mm256_cmpeq_epi32(bounded, limit));
+    tanh_abs = _mm256_blendv_ps(tanh_abs, _mm256_set1_ps(1.0f), saturated);
+    const __m256 nan = _mm256_castsi256_ps(_mm256_cmpgt_epi32(mag, _mm256_set1_epi32(0x7f800000)));
+    const __m256 quiet = _mm256_castsi256_ps(_mm256_or_si256(mag, _mm256_set1_epi32(0x00400000)));
+    tanh_abs = _mm256_blendv_ps(tanh_abs, quiet, nan);
 
     // 应用 sign
     __m256 sign_mask = _mm256_set1_ps(-0.0f);
@@ -310,7 +319,11 @@ __m512 log512_ps(__m512 x) {
 }
 
 __m512 tanh512_ps(__m512 x) {
-    __m512 x_abs = _mm512_andnot_ps(_mm512_set1_ps(-0.0f), x);
+    // Same bounded arithmetic and special-value contract as tanh256_ps.
+    const __m512i mag = _mm512_and_si512(_mm512_castps_si512(x), _mm512_set1_epi32(0x7fffffff));
+    const __m512i limit = _mm512_castps_si512(_mm512_set1_ps(10.0f));
+    const __m512i bounded = _mm512_min_epi32(mag, limit);
+    const __m512 x_abs = _mm512_castsi512_ps(bounded);
 
     // Padé [5/4]
     __m512 x2 = _mm512_mul_ps(x_abs, x_abs);
@@ -324,7 +337,7 @@ __m512 tanh512_ps(__m512 x) {
     __m512 pade = _mm512_div_ps(_mm512_mul_ps(x_abs, num), den);
 
     // exp 公式路径
-    __m512 two_x = _mm512_min_ps(_mm512_add_ps(x_abs, x_abs), _mm512_set1_ps(20.0f));
+    __m512 two_x = _mm512_add_ps(x_abs, x_abs);
     __m512 exp_neg_2x = exp512_ps(_mm512_sub_ps(_mm512_setzero_ps(), two_x));
     __m512 exp_result = _mm512_div_ps(
         _mm512_sub_ps(_mm512_set1_ps(1.0f), exp_neg_2x),
@@ -333,6 +346,12 @@ __m512 tanh512_ps(__m512 x) {
     // |x| < 1.0 用 Padé
     __mmask16 use_pade = _mm512_cmp_ps_mask(x_abs, _mm512_set1_ps(1.0f), _CMP_LT_OQ);
     __m512 tanh_abs = _mm512_mask_blend_ps(use_pade, exp_result, pade);
+
+    const __mmask16 saturated = _mm512_cmpeq_epi32_mask(bounded, limit);
+    tanh_abs = _mm512_mask_mov_ps(tanh_abs, saturated, _mm512_set1_ps(1.0f));
+    const __mmask16 nan = _mm512_cmpgt_epi32_mask(mag, _mm512_set1_epi32(0x7f800000));
+    const __m512 quiet = _mm512_castsi512_ps(_mm512_or_si512(mag, _mm512_set1_epi32(0x00400000)));
+    tanh_abs = _mm512_mask_mov_ps(tanh_abs, nan, quiet);
 
     __m512 sign_mask = _mm512_set1_ps(-0.0f);
     __m512 x_sign = _mm512_and_ps(x, sign_mask);
