@@ -49,6 +49,42 @@ TEST(StorageSemantics, DefaultConstruct) {
     EXPECT_EQ(s.dtype(), DType::kFloat);
 }
 
+TEST(StorageSemantics, RejectUnownedPendingMarker) {
+    // The marker is one byte of metadata. It must never become a data pointer,
+    // even when an external shared_ptr has lost its original deleter.
+    Storage unowned(std::shared_ptr<char>(&ct::c3::pendingMarker, [](char*) {}),
+                    1, DType::kFloat);
+    EXPECT_THROW((void)unowned.data<float>(), std::runtime_error);
+    EXPECT_THROW((void)std::as_const(unowned).data<float>(), std::runtime_error);
+    EXPECT_THROW((void)unowned.clone(), std::runtime_error);
+    EXPECT_THROW((void)unowned.pendingValue(), std::runtime_error);
+    Storage emptyOwner(std::shared_ptr<char>(&ct::c3::pendingMarker, ct::c3::PendingOwner{}),
+                       1, DType::kFloat);
+    EXPECT_THROW((void)emptyOwner.data<float>(), std::runtime_error);
+}
+
+TEST(StorageSemantics, ValidateDeferredAddressBeforePublishing) {
+    struct Deferred final : ct::c3::PendingStorage {
+        float value = 1.25f;
+        char* address = nullptr;
+        char* resolve() override { return address; }
+    };
+    auto state = std::make_shared<Deferred>();
+    Storage s(std::shared_ptr<char>(&ct::c3::pendingMarker, ct::c3::PendingOwner{state}),
+              1, DType::kFloat);
+    const Storage shared = s;
+    EXPECT_THROW((void)shared.data<float>(), std::runtime_error);
+    state->address = &ct::c3::pendingMarker;
+    EXPECT_THROW((void)s.data<float>(), std::runtime_error);
+    state->address = reinterpret_cast<char*>(&state->value);
+    EXPECT_EQ(s.pendingValue(), state);
+    EXPECT_EQ(shared.data<float>(), &state->value);
+    auto copy = s.clone();
+    s.data<float>()[0] = 3.5f;
+    EXPECT_EQ(shared.data<float>()[0], 3.5f);
+    EXPECT_EQ(copy.data<float>()[0], 1.25f);
+}
+
 TEST(StorageSemantics, ReadWrite) {
     Storage s(4, DType::kFloat, DeviceType::kCPU);
     float* p = s.data<float>();

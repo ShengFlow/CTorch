@@ -64,18 +64,31 @@ private:
     * 内存分配通过DeviceAllocator接口实现，支持多设备
     */
    std::shared_ptr<char> _data;
+   // The marker is metadata, never storage. Fail closed if an externally
+   // supplied control block cannot recover the deferred materializer.
+   const std::shared_ptr<ct::c3::PendingStorage>& checkedPendingState() const {
+       auto* owner = std::get_deleter<ct::c3::PendingOwner>(_data);
+       if (!owner || !owner->state) [[unlikely]] {
+           CtorchError::throwException(ErrorPlatform::kGENERAL, ErrorType::MEMORY,
+                                       "Storage: missing deferred storage owner");
+       }
+       return owner->state;
+   }
    char* address() const {
        auto* p = _data.get();
        if (p != &ct::c3::pendingMarker) return p;
-       auto* owner = std::get_deleter<ct::c3::PendingOwner>(_data);
-       return owner ? owner->state->resolve() : p;
+       char* resolved = checkedPendingState()->resolve();
+       if (!resolved || resolved == &ct::c3::pendingMarker) [[unlikely]] {
+           CtorchError::throwException(ErrorPlatform::kGENERAL, ErrorType::MEMORY,
+                                       "Storage: invalid deferred storage address");
+       }
+       return resolved;
    }
 public:
    // Preserve Storage layout. All views share one deferred value and one materialization.
    std::shared_ptr<ct::c3::PendingStorage> pendingValue() const {
        if (_data.get() != &ct::c3::pendingMarker) return {};
-       auto* owner = std::get_deleter<ct::c3::PendingOwner>(_data);
-       return owner ? owner->state : nullptr;
+       return checkedPendingState();
    }
 private:
 
