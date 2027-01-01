@@ -31,8 +31,9 @@ static void compare(const Tensor& actual,const Tensor& expected,int code,int kin
         }
     }
 }
-static auto compile(const cj::Graph& g) {
+static auto compile(const cj::Graph& g, int optLevel = 3) {
     cj::CompileOptions opts;
+    opts.opt_level=optLevel;
     opts.enable_fusion=false;
     auto k=cj::C3Engine::getInstance().compile(g,opts);
     if(!k)throw std::runtime_error("no compiled reduction");
@@ -44,7 +45,7 @@ static void reject(cj::CompiledKernel& kernel,const Tensor& wrong) {
     catch(const std::exception&) { return; }
     fail("unsafe kernel input accepted",wrong.sizes().size(),wrong.numel());
 }
-static void plain(Dims dims,int axis,bool keep) {
+static void plain(Dims dims,int axis,bool keep,int optLevel=3) {
     Tensor x(ShapeTag{},dims);
     for(size_t i=0;i<x.numel();++i)x.data_write<float>()[i]=float(int(i%51)-29)*.025f;
     x.data_write<float>()[0]=1e30f;
@@ -53,7 +54,7 @@ static void plain(Dims dims,int axis,bool keep) {
     cj::Graph g;auto d=Desc::fromShape(dims);
     auto id=g.addInput(d);
     g.markOutput(g.addNode(cj::SumReduceNode{d,axis,keep},{id},Desc::fromShape(ref.sizes())));
-    auto k=compile(g);
+    auto k=compile(g,optLevel);
     auto out=k->execute({x});
     compare(out.at(0),ref,axis,dims.size());
     if(axis<0) {
@@ -158,6 +159,8 @@ int main() {
     cj::ProcessSession session;AutoGrad::EnableGrad=false;
     plain({31,517},0,false);plain({31,517},1,true);
     plain({5,13,17},1,false);plain({4,7,13},2,true);plain({31,517},-1,false);
+    // O4 must preserve the external host reduction ABI as well.
+    plain({11,523},1,true,4);
     for(int code:{1,2,5,6,9,10})for(int mode:{0,1,2})expr(code,mode);
     warmed();
     std::printf("compiled reductions: %d checks, %d failures\n",runs,failures);

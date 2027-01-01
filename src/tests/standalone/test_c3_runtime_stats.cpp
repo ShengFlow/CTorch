@@ -2,6 +2,7 @@
 #include "CtorchScheduler.h"
 #include "C3/C3Cleanup.h"
 #include "C3/C3RuntimeStats.h"
+#include <algorithm>
 #include <future>
 #include <stdexcept>
 
@@ -80,6 +81,28 @@ int main() {
     check(bool(engine.compile(full, direct)), "explicit graph compilation");
     s = runtime::snapshot();
     check(s.epilogues == 1 && s.fused_ops == 2, "MatMul + bias + Tanh epilogue");
+    // Exercise the O4 dead-value pass on a real external BLAS declaration.
+    // The 2x4 example above only reaches the inline matmul lowering.
+    {
+        Graph external;
+        const auto square = TensorDesc::fromShape({16, 16});
+        auto a = external.addInput(square);
+        auto b = external.addInput(square);
+        external.markOutput(external.addNode(ct::c3::MatMulNode{square, square}, {a, b}, square));
+        CompileOptions extreme;
+        extreme.opt_level = 4;
+        extreme.enable_cache = false;
+        auto compiled = engine.compile(external, extreme);
+        check(compiled && compiled->optLevel() == 4, "O4 external matmul compilation");
+        Tensor x(ShapeTag{}, {16, 16}), y(ShapeTag{}, {16, 16});
+        std::fill_n(x.data_write<float>(), x.numel(), 0.5f);
+        std::fill_n(y.data_write<float>(), y.numel(), 0.25f);
+        auto output = compiled->execute({x, y});
+        check(output.size() == 1 && output[0].sizes() == x.sizes(), "O4 matmul shape");
+        auto values = output[0].data_read<float>();
+        check(std::all_of(values, values + x.numel(), [](float v) { return v == 2.f; }),
+              "O4 external matmul value");
+    }
     shutdownAll();
     std::puts("C3 runtime stats PASS");
 }
