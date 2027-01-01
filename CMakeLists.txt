@@ -140,6 +140,7 @@ if(CT_ENABLE_MLIR)
     include_directories(${CMAKE_CURRENT_BINARY_DIR})
 endif()
 
+option(TEST_ENABLED "Enable tests?" ON)
 option(FETCH_GOOGLETEST "Fetch googletest from remote" OFF)
 enable_testing()
 
@@ -1264,7 +1265,11 @@ function(add_multiarch_executable NAME)
         add_executable(${TARGET_NAME} ${ARG_FILES})
         target_compile_options(${TARGET_NAME} PRIVATE -march=${ARCH})
         target_link_libraries(${TARGET_NAME} PRIVATE CTorch gtest gtest_main)
-        gtest_discover_tests(${TARGET_NAME})
+        # Discovery also registers a NOT_BUILT placeholder. Embedded builds
+        # that opt out of our tests must not inherit those CTest entries.
+        if(TEST_ENABLED)
+            gtest_discover_tests(${TARGET_NAME})
+        endif()
 
         # --- GDB pretty-printer auto-load: generate <target>-gdb.py ---
         list(LENGTH _CT_GDB_SCRIPTS _CT_NUM_SCRIPTS)
@@ -1375,8 +1380,7 @@ elseif(UNIX AND NOT APPLE)
     )
 endif()
 
-option(TEST_ENABLED "Enable tests?" ON)
-if (${TEST_ENABLED})
+if(TEST_ENABLED)
     # Homebrew gtest include path (macOS)
     if(APPLE AND EXISTS /opt/homebrew/include/gtest/gtest.h)
         include_directories(/opt/homebrew/include)
