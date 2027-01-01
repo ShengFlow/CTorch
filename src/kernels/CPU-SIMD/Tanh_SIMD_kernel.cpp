@@ -11,6 +11,9 @@
 #include "../../../include/Tensor.h"
 #include "../../../include/kernels/SIMDMath.h"
 #include <cmath>
+#if defined(__aarch64__)
+namespace ct::kernels::simd {void tanhBlocks(const float*,float*,size_t);}
+#endif
 
 #if defined(__x86_64__) || defined(__i386__)
 #include <immintrin.h>  // x86 SIMD指令
@@ -59,7 +62,8 @@ Tensor Tanh_SIMD_kernel(const Tensor& a) {
     }
 #elif defined(__aarch64__)
     // ARM NEON: 4-wide 调用 SIMDMath 的 tanh_neon_f32
-    size_t i = 0;
+    size_t i = count/16*16;
+    if(i) ct::kernels::simd::tanhBlocks(a_data,result_data,i);
     for (; i + 3 < count; i += 4) {
         float32x4_t x = vld1q_f32(&a_data[i]);
         vst1q_f32(&result_data[i],

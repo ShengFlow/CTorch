@@ -6,6 +6,7 @@
  */
 
 #include "../kernels.h"
+#include "../CPU/DeferredAdd.h"
 #include "../../../include/CtorchError.h"
 #include "../../../include/Tensor.h"
 #include "../../../include/CoreDefs.h"
@@ -52,6 +53,11 @@ CT_HOT Tensor Add_SIMD_kernel(const Tensor& a, const Tensor& b) {
 
     // 形状相同：直接SIMD
     if (a.sizes() == b.sizes()) {
+#if defined(CT_ENABLE_MLIR) && !defined(CT_DISABLE_C3)
+        if (auto pending=b.storage().pendingValue())
+            if (auto out=ct::c3::automatic::tryDeferredAdd(a,b,pending))
+                return std::move(*out);
+#endif
         size_t elem_count = a.numel();
         const float* CT_RESTRICT a_data = a.data_read<float>();
         const float* CT_RESTRICT b_data = b.data_read<float>();

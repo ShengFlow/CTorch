@@ -485,7 +485,7 @@ float32x4_t log_neon_f32(float32x4_t x) {
     return result;
 }
 
-float32x4_t tanh_neon_f32(float32x4_t x) {
+template<int Mode> static inline float32x4_t tanhLanes(float32x4_t x) {
     // 关键修复：原 (1 - e^(-2u))/(1 + e^(-2u)) 公式在 u→0 时有灾难性精度损失
     // (因为 1 - e^(-u) ≈ u 时会丢 ~16 bit 精度)
     //
@@ -523,13 +523,41 @@ float32x4_t tanh_neon_f32(float32x4_t x) {
         vaddq_f32(vdupq_n_f32(1.0f), exp_neg_2x));
 
     // 根据 |x| 选择（与 AVX2 路径同步：|x| < 1.0 用 Padé，更大用 exp）
-    uint32x4_t use_pade = vcltq_f32(x_abs, vdupq_n_f32(1.0f));
-    float32x4_t tanh_abs = vbslq_f32(use_pade, pade, exp_result);
+    float32x4_t tanh_abs;
+    if constexpr (Mode==1) tanh_abs=pade;
+    else if constexpr (Mode==2) tanh_abs=exp_result;
+    else tanh_abs=vbslq_f32(vcltq_f32(x_abs,vdupq_n_f32(1.f)),pade,exp_result);
 
     // 应用 sign
     uint32x4_t sign_mask = vdupq_n_u32(0x80000000);
     uint32x4_t x_sign = vandq_u32(vreinterpretq_u32_f32(x), sign_mask);
     return vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(tanh_abs), x_sign));
+}
+
+float32x4_t tanh_neon_f32(float32x4_t x) { return tanhLanes<0>(x); }
+
+// Classify by magnitude bits so the cut at 1 is exact and NaNs never
+// enter the polynomial-only path. Mixed blocks retain the lane selector.
+void tanhBlocks(const float* in,float* out,size_t count) {
+    for(size_t i=0;i<count;i+=16) {
+        auto x=vld1q_f32_x4(in+i);
+        auto mask=[](float32x4_t a) {
+            return vcltq_u32(vshlq_n_u32(vreinterpretq_u32_f32(a),1),vdupq_n_u32(0x7f000000));
+        };
+        auto m0=mask(x.val[0]),m1=mask(x.val[1]),m2=mask(x.val[2]),m3=mask(x.val[3]);
+        if(!vmaxvq_u32(vorrq_u32(vorrq_u32(m0,m1),vorrq_u32(m2,m3)))) {
+            for(size_t j=0;j<4;++j)x.val[j]=tanhLanes<2>(x.val[j]);
+        } else if(vminvq_u32(vandq_u32(vandq_u32(m0,m1),vandq_u32(m2,m3)))) {
+            for(size_t j=0;j<4;++j)x.val[j]=tanhLanes<1>(x.val[j]);
+        } else {
+            // On mixed data stop speculating for this tensor. The old
+            // four-lane loop has no per-block classification overhead.
+            for (size_t k=i;k<count;k+=4)
+                vst1q_f32(out+k,tanhLanes<0>(vld1q_f32(in+k)));
+            return;
+        }
+        vst1q_f32_x4(out+i,x);
+    }
 }
 
 float32x4_t sigmoid_neon_f32(float32x4_t x) {

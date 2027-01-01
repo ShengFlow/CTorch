@@ -31,6 +31,17 @@ std::vector<GradPack> SumNode::backward(const std::vector<Tensor>& downStreamGra
         return ret;
     }
     const Tensor& input = _inputs[0];
+    if (input.device()==DeviceType::kCPU && input.dtype()==DType::kDouble) {
+        const auto& incoming=downStreamGrads[0];
+        const auto n=input.numel();
+        if (!n) return ret;
+        double g=incoming.dtype()==DType::kDouble ? incoming.data_read<double>()[0]
+                                                   : incoming.data_read<float>()[0];
+        Tensor grad(ShapeTag{},input.sizes(),input.dtype(),input.device(),false);
+        std::fill_n(grad.data_write<double>(),n,g);
+        ret.push_back(GradPack::single(_upStreamNodes[0],std::move(grad),0));
+        return ret;
+    }
     const float* gdata = downStreamGrads[0].data_read<float>();
     if (!gdata) {
         return ret;
@@ -38,7 +49,7 @@ std::vector<GradPack> SumNode::backward(const std::vector<Tensor>& downStreamGra
     float g = gdata[0];  // 下游标量梯度 dL/dc
 
     // 全 reduce 反向: 把标量 g 广播(填满)到输入形状, NEON 4-wide 填充
-    Tensor grad_input(ShapeTag{}, input.sizes(), input.dtype(), input.device());
+    Tensor grad_input(ShapeTag{}, input.sizes(), input.dtype(), input.device(), input.device()!=DeviceType::kCPU);
     fill_f32(grad_input.data_write<float>(), input.numel(), g);
 
     ret.push_back(GradPack::single(_upStreamNodes[0], std::move(grad_input), 0));

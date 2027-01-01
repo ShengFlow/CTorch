@@ -404,6 +404,12 @@ class Tensor {
     /// @param shape 张量形状
     /// @param dtype 数据类型
     /// @param device 设备类型
+    template<class Axis> requires std::is_same_v<Axis, ctorch::TensorAxis>
+    Tensor(PlaceholderTag,const Axis& dims,DType dtype=DType::kFloat,
+           DeviceType device=DeviceType::kCPU)
+        : tensor_id_(global_tensor_id++), _storage_offset(0),
+          _device(device), _dtype(dtype), _shape(dims) { computeStrides(); }
+
     Tensor(PlaceholderTag /*tag*/, const std::vector<size_t> &shape,
            DType dtype = DType::kFloat, DeviceType device = DeviceType::kCPU)
         : tensor_id_(global_tensor_id++),

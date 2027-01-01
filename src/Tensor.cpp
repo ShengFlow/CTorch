@@ -38,6 +38,7 @@ struct RankScratch {
 #include "../include/AutoGrad/Nodes/MeanNode.h"
 #include "../include/AutoGrad/Nodes/DimReduceNode.h"
 #include "kernels/CPU-SIMD/ReduceSIMD.h"
+#include "kernels/CPU/StableReduce.h"
 #include "../include/AutoGrad/Nodes/SiLUNode.h"
 #include "../include/AutoGrad/Nodes/SwiGLUNode.h"
 #include "../include/ops/SiLU.h"
@@ -46,6 +47,7 @@ struct RankScratch {
 #include "../include/DeviceAllocator.h"
 #include "../include/CtorchScheduler.h"
 
+#include "kernels/CPU/DeferredAdd.h"
 #include "AutoRegion.inc"
 #include <random>
 #include <cmath>
@@ -56,11 +58,21 @@ namespace {
 /**
  * @brief 检查 size_t 乘法是否溢出，溢出时抛出 MEMORY 异常
  */
-inline size_t checked_mul(size_t a, size_t b, const char *msg) {
-    if (a != 0 && b > SIZE_MAX / a) {
-        CtorchError::throwException(ErrorPlatform::kGENERAL, ErrorType::MEMORY, msg);
-    }
-    return a * b;
+CT_COLD void productOverflow(const char* message) {
+    CtorchError::throwException(ErrorPlatform::kGENERAL, ErrorType::MEMORY, message);
+}
+
+// Keep the string/exception path out of tight loops over Tensor::numel().
+// The overflow test stays in place for views, empty axes and dynamic ranks.
+CT_ALWAYS_FORCEINLINE size_t checked_mul(size_t a, size_t b, const char* msg) {
+#if defined(__GNUC__) || defined(__clang__)
+    size_t product;
+    if (__builtin_mul_overflow(a,b,&product)) [[unlikely]] productOverflow(msg);
+    return product;
+#else
+    if (a && b>SIZE_MAX/a) [[unlikely]] productOverflow(msg);
+    return a*b;
+#endif
 }
 
 /**
@@ -113,8 +125,8 @@ size_t Tensor::numel() const {
     constexpr auto overflow = "Tensor numel overflow: shape product exceeds addressable memory";
     // Multiplying the first extent by one cannot overflow. Keep the remaining
     // checked operations in order, including for zero-sized dimensions.
+    if (rank == 2) [[likely]] return checked_mul(_shape[0], _shape[1], overflow);
     if (rank == 1) return _shape[0];
-    if (rank == 2) return checked_mul(_shape[0], _shape[1], overflow);
     const size_t* dims = _shape.data();
     size_t prod = dims[0];
     for (size_t i = 1; i < rank; ++i) {
@@ -942,6 +954,33 @@ Tensor Tensor::broadcast_to(const std::vector<size_t> &shape) const {
     if (!is_contiguous() || _storage_offset != 0 || _lazy) dense.emplace(contiguousRaw());
     const Tensor& src = dense ? *dense : *this;
 
+    auto attach = [&](Tensor& result) {
+        if (AutoGrad::EnableGrad && requires_grad()) {
+            auto& arena = Arena::getInstance();
+            if (!getRelatedNode()) setRelatedNode(arena.invoke<GradAccumulator>(getWeakPtr()));
+            auto owner = std::make_shared<Tensor>(result);
+            owner->set_requires_grad(true);
+            result.set_requires_grad(true);
+            std::vector<Tensor> saved;
+            saved.emplace_back(saveForBackward(*this));
+            auto node = arena.invoke<BroadcastNode>(
+                std::vector<std::shared_ptr<Node>>{getRelatedNode()},
+                std::move(saved), std::weak_ptr<Tensor>(owner));
+            getRelatedNode()->increase();
+            result.setRelatedNode(node);
+            node->setResultOwner(owner);
+        }
+    };
+#if defined(CT_ENABLE_MLIR) && !defined(CT_DISABLE_C3)
+    if (_device==DeviceType::kCPU && _dtype==DType::kFloat && shape.size()==2 &&
+        current_shape[0]==1 && current_shape[1]==shape[1] && shape[0]>1 && shape[1] &&
+        ct::c3::automatic::enabled()) {
+        checked_mul(checked_mul(shape[0],shape[1],"broadcast row elements"),sizeof(float),"broadcast row bytes");
+        Tensor result=ct::c3::automatic::repeatRow(src,shape);
+        attach(result);
+        return result;
+    }
+#endif
     // Every CPU broadcast branch fills the entire destination.
     Tensor result(ShapeTag{}, shape, _dtype, _device, _device != DeviceType::kCPU);
 
@@ -1023,21 +1062,7 @@ Tensor Tensor::broadcast_to(const std::vector<size_t> &shape) const {
         }
     }
 
-    if (AutoGrad::EnableGrad && requires_grad()) {
-        auto& arena = Arena::getInstance();
-        if (!getRelatedNode()) setRelatedNode(arena.invoke<GradAccumulator>(getWeakPtr()));
-        auto owner = std::make_shared<Tensor>(result);
-        owner->set_requires_grad(true);
-        result.set_requires_grad(true);
-        std::vector<Tensor> saved;
-        saved.emplace_back(saveForBackward(*this));
-        auto node = arena.invoke<BroadcastNode>(
-            std::vector<std::shared_ptr<Node>>{getRelatedNode()},
-            std::move(saved), std::weak_ptr<Tensor>(owner));
-        getRelatedNode()->increase();
-        result.setRelatedNode(node);
-        node->setResultOwner(owner);
-    }
+    attach(result);
     return result;
 }
 
@@ -1311,15 +1336,27 @@ void Tensor::applyHouseholder(const Tensor& v, float tau, std::size_t k_offset) 
     CtorchScheduler::getInstance().dispatch_applyhk(*this, v, tau, k_offset, p_cols);
 }
 
-// 求和操作
+namespace {
+bool stableCPU(const Tensor& x) {
+    return x.device()==DeviceType::kCPU &&
+           (x.dtype()==DType::kFloat || x.dtype()==DType::kDouble);
+}
+void reduceDenseCPU(const Tensor& src, size_t outer, size_t length, size_t inner,
+                    Tensor& dst, bool mean) {
+    if (!outer || !inner) return;
+    if (!length) {
+        dst.zero();
+        return;
+    }
+    if (src.dtype()==DType::kFloat)
+        ctorch::kernels::cpu::reduce(src.data_read<float>(),outer,length,inner,dst.data_write<float>(),mean);
+    else
+        ctorch::kernels::cpu::reduce(src.data_read<double>(),outer,length,inner,dst.data_write<double>(),mean);
+}
+} // namespace
+
 Tensor Tensor::sum() const {
-    // ============= 2026-09-06 反向传播修复 =============
-    // 旧实现 = flat.dot(ones), 注释声称 dispatch<op::Dot> 自动挂 DotNode、backward 完整,
-    // 但仓库从未实现 DotNode(仅 Ctools.h 有 op::Dot 枚举, AutoGrad.h 无 dispatch 分支)
-    // → sum/mean 作 loss 时 backward 静默不填任何梯度。
-    // 修复: 前向数值仍用 dot(ones)(走调度 kernel, O(numel)), 反向显式挂 SumNode
-    // (全 reduce: ∂L/∂a = dL/dc 广播), 绕过缺失的 DotNode/ReshapeNode。
-    if (_storage.size() == 0) {
+    if ((!_lazy && _storage.empty()) || numel()==0) {
         Tensor result(ShapeTag{}, {1}, _dtype, _device);
         if (_dtype == DType::kFloat) {
             float* rw = result.data_write<float>();
@@ -1343,24 +1380,22 @@ Tensor Tensor::sum() const {
         return result;
     }
     const size_t N = numel();
-    // [Fix 2026-09-17] 展平前先连续化。
-    //
-    // 旧实现直接 reshape({N})：reshape 只改元数据、不移动数据，对非连续输入
-    // （切片 / 转置的结果）会按紧凑布局重算 strides，dot 随后按错误布局读取，
-    // 得到静默错乱的结果。reshapeNoGrad 现已显式拒绝非连续输入，故此处需先
-    // 物化一份连续副本；仅在非连续时才产生一次 O(numel) 拷贝。
     std::optional<Tensor> materialized;
     if (!is_contiguous()) materialized.emplace(contiguousRaw());
-    const Tensor& flat_src = materialized ? *materialized : *this;
-    Tensor flat_this = flat_src.reshapeNoGrad({N});
-    // This private reduction input is consumed only by the numeric kernel.
-    // SumNode / MeanNode below own the original edge.
-    flat_this.detach_autograd();
-    flat_this.set_requires_grad(false);
-    Tensor ones_1d(ShapeTag{}, ctorch::TensorAxis{N}, _dtype, _device,
-                   _device != DeviceType::kCPU || _dtype != DType::kFloat);
-    ones_1d.ones();
-    Tensor result = flat_this.dot(ones_1d);  // 前向数值: Σ a_i
+    const Tensor& src = materialized ? *materialized : *this;
+    Tensor result = [&] {
+        if (stableCPU(src)) {
+            Tensor out(ShapeTag{}, {}, _dtype, _device, false);
+            reduceDenseCPU(src,1,N,1,out,false);
+            return out;
+        }
+        Tensor flat=src.reshapeNoGrad({N});
+        flat.detach_autograd();
+        flat.set_requires_grad(false);
+        Tensor ones(ShapeTag{}, ctorch::TensorAxis{N}, _dtype, _device);
+        ones.ones();
+        return flat.dot(ones);
+    }();
 
     if (AutoGrad::EnableGrad && requires_grad()) {
         auto result_ptr = std::make_shared<Tensor>(result);
@@ -1379,7 +1414,7 @@ Tensor Tensor::sum() const {
 // ======================= 运算符模板辅助函数 =======================
 
 // 二元 Tensor-Tensor 运算模板 (+, -, *, /)
-template <op OpType> static Tensor binaryOpImpl(const Tensor &a, const Tensor &b) {
+template <op OpType,bool OwnedScalar=false> static Tensor binaryOpImpl(const Tensor &a, const Tensor &b) {
     if (a.dtype() != b.dtype()) {
         CtorchError::throwException(ErrorPlatform::kGENERAL, ErrorType::DATATYPE,
                                     "张量数据类型不匹配");
@@ -1388,7 +1423,7 @@ template <op OpType> static Tensor binaryOpImpl(const Tensor &a, const Tensor &b
         CtorchError::throwException(ErrorPlatform::kGENERAL, ErrorType::DEVICE_COMPAT,
                                     "张量设备类型不匹配");
     }
-    if constexpr(OpType==op::Mul || OpType==op::Add) { CT_AUTO_REGION(OpType,a,&b); }
+    if constexpr(OpType==op::Mul || OpType==op::Add) { CT_AUTO_REGION(OpType,a,&b,OwnedScalar); }
     return AutoGrad::dispatch<OpType>(a, b);
 }
 
@@ -1495,8 +1530,8 @@ Tensor Tensor::operator*(const Tensor &other) const { return binaryOpImpl<op::Mu
 
 Tensor Tensor::operator*(float scalar) const {
     Tensor scalar_tensor(scalar, _device);
-    scalar_tensor = scalar_tensor.to(_dtype);
-    return binaryOpImpl<op::Mul>(*this, scalar_tensor);
+    if (_dtype!=DType::kFloat) scalar_tensor=scalar_tensor.to(_dtype);
+    return binaryOpImpl<op::Mul,true>(*this,scalar_tensor);
 }
 
 // 一元负号运算符
@@ -1507,8 +1542,8 @@ Tensor Tensor::operator+(const Tensor &other) const { return binaryOpImpl<op::Ad
 
 Tensor Tensor::operator+(float scalar) const {
     Tensor scalar_tensor(scalar, _device);
-    scalar_tensor = scalar_tensor.to(_dtype);
-    return binaryOpImpl<op::Add>(*this, scalar_tensor);
+    if (_dtype!=DType::kFloat) scalar_tensor=scalar_tensor.to(_dtype);
+    return binaryOpImpl<op::Add,true>(*this,scalar_tensor);
 }
 
 Tensor Tensor::operator-(float scalar) const {
@@ -2054,7 +2089,7 @@ Tensor Tensor::sum(int dim, bool keepdim) const {
         output_shape = {1};
     }
 
-    Tensor result(ShapeTag{}, output_shape, _dtype, _device);
+    Tensor result(ShapeTag{}, output_shape, _dtype, _device, !stableCPU(src));
 
 #ifdef __APPLE__
     if (_device == DeviceType::kMPS) {
@@ -2077,24 +2112,15 @@ Tensor Tensor::sum(int dim, bool keepdim) const {
     const size_t stride_dim = post_dim_elements;
     const size_t pre_dim_stride = dim_size * post_dim_elements;
 
-    switch (_dtype) {
+    if (stableCPU(src)) {
+        reduceDenseCPU(src,pre_dim_elements,dim_size,post_dim_elements,result,false);
+    } else switch (_dtype) {
     case DType::kFloat: {
         const float *data  = src.data_read<float>();
         float *result_data = result.data_write<float>();
         // 仅当最内维归约(post_dim_elements == 1)时, 每行 dim_size 个元素才是连续的
         if (post_dim_elements == 1) {
             ctorch::kernels::simd::reduce_rows_sum_f32(data, pre_dim_elements, dim_size, result_data);
-        } else if (_device==DeviceType::kCPU && post_dim_elements>=4) {
-            // Broadcast VJP: keep the reduction axis in order, vectorize
-            // across independent contiguous output columns, not across rows.
-            for (size_t i=0; i<pre_dim_elements; ++i) {
-                auto* dst=result_data+i*post_dim_elements;
-                std::fill_n(dst,post_dim_elements,0.f);
-                for (size_t j=0; j<dim_size; ++j) {
-                    const auto* line=data+i*pre_dim_stride+j*stride_dim;
-                    for (size_t k=0; k<post_dim_elements; ++k) dst[k]+=line[k];
-                }
-            }
         } else {
             for (size_t i = 0; i < pre_dim_elements; ++i) {
                 for (size_t k = 0; k < post_dim_elements; ++k) {
@@ -2151,21 +2177,73 @@ Tensor Tensor::sum(int dim, bool keepdim) const {
     return result;
 }
 
-Tensor Tensor::sum(const std::vector<int> &dims, bool keepdim) const {
-    // [Fix 2026-09-06] 此前 result = *this 拷贝起步, 第一级 sum 挂在拷贝的 GradAccumulator
-    // 上 → 梯度填不到原始张量(多级链 x.grad 为 null)。改为第一级直接对 *this 归约。
-    if (dims.empty()) {
-        return sum();  // 空 dims = 全 reduce(与 PyTorch 语义一致)
-    }
-    if (dims.size()==1) return sum(dims.front(),keepdim);
-    std::vector<int> sorted_dims = dims;
-    std::sort(sorted_dims.begin(), sorted_dims.end(), std::greater<int>());
+namespace {
+// Reduce a group in one operation. Sequentially narrowing each intermediate
+// can lose the entire residual across two reduced dimensions.
+Tensor reduceAxes(const Tensor& x,const std::vector<int>& dims,bool keep,bool mean) {
+    if (dims.empty()) return mean?x.mean():x.sum();
+    if (dims.size()==1) return mean?x.mean(dims.front(),keep):x.sum(dims.front(),keep);
 
-    Tensor result = sum(sorted_dims[0], keepdim);
-    for (size_t i = 1; i < sorted_dims.size(); ++i) {
-        result = result.sum(sorted_dims[i], keepdim);
+    const int rank=static_cast<int>(x.dim());
+    std::vector<int> axes=dims;
+    for (auto& a:axes) {
+        if (a<0) a+=rank;
+        if (a<0 || a>=rank)
+            CtorchError::throwException(ErrorPlatform::kGENERAL,ErrorType::DIMENSION,
+                                        "reduction axis out of range");
     }
-    return result;
+    std::sort(axes.begin(),axes.end());
+    if (std::adjacent_find(axes.begin(),axes.end())!=axes.end())
+        CtorchError::throwException(ErrorPlatform::kGENERAL,ErrorType::DIMENSION,
+                                    "duplicate reduction axis");
+    if (!stableCPU(x) || !x.numel()) {
+        auto one=[&](const Tensor& t,int a){ return mean?t.mean(a,keep):t.sum(a,keep); };
+        Tensor result=one(x,axes.back());
+        for (size_t i=axes.size()-1;i--;) result=one(result,axes[i]);
+        return result;
+    }
+    std::vector<size_t> out;
+    std::vector<int> kept;
+    size_t width=1;
+    for (int a=0;a<rank;++a) {
+        if (std::binary_search(axes.begin(),axes.end(),a)) {
+            width*=x.sizes()[a];
+            if (keep) out.push_back(1);
+        } else {
+            kept.push_back(a);
+            out.push_back(x.sizes()[a]);
+        }
+    }
+    if (kept.empty()) {
+        if (out.empty()) out.push_back(1);
+        return (mean?x.mean():x.sum()).reshape(out);
+    }
+    size_t inner=1;
+    std::optional<Tensor> view;
+    if (axes.back()-axes.front()+1==static_cast<int>(axes.size())) {
+        for (int a=axes.back()+1;a<rank;++a) inner*=x.sizes()[a];
+    } else {
+        // Bring retained axes to the front in their original order using
+        // differentiable views. Only the final layout may need a dense copy.
+        std::vector<int> order(rank);
+        for (int a=0;a<rank;++a) order[a]=a;
+        for (size_t j=0;j<kept.size();++j) {
+            auto k=std::find(order.begin()+j,order.end(),kept[j])-order.begin();
+            if (k==static_cast<int>(j)) continue;
+            auto next=(view?*view:x).transpose(int(j),int(k));
+            view.emplace(std::move(next));
+            std::swap(order[j],order[k]);
+        }
+    }
+    const Tensor& src=view?*view:x;
+    const auto outer=src.numel()/width/inner;
+    auto group=[&](const Tensor& t){return t.reshape({outer,width,inner});};
+    auto grouped=src.is_contiguous()?group(src):group(src.contiguous());
+    return (mean?grouped.mean(1,false):grouped.sum(1,false)).reshape(out);
+}
+} // namespace
+Tensor Tensor::sum(const std::vector<int> &dims, bool keepdim) const {
+    return reduceAxes(*this,dims,keepdim,false);
 }
 
 Tensor Tensor::log() const { return AutoGrad::dispatch<op::Log>(*this); }
@@ -2200,11 +2278,7 @@ Tensor Tensor::min(const Tensor &other) const { return AutoGrad::dispatch<op::Mi
 Tensor Tensor::max(const Tensor &other) const { return AutoGrad::dispatch<op::Max>(*this, other); }
 
 Tensor Tensor::mean() const {
-    // ============= 2026-09-06 反向传播修复 =============
-    // 旧实现为裸循环求和且完全未挂节点 → backward 静默断链。
-    // 修复: 前向 = dot(ones) * (1/n)(走调度 kernel), 反向显式挂 MeanNode
-    // (全 reduce: ∂L/∂a = dL/dc / n 广播)。
-    if (numel() == 0 || _storage.size() == 0) {
+    if ((!_lazy && _storage.empty()) || numel()==0) {
         Tensor result(ShapeTag{}, {1}, _dtype, _device);
         if (_dtype == DType::kFloat) {
             float* rw = result.data_write<float>();
@@ -2228,28 +2302,22 @@ Tensor Tensor::mean() const {
         return result;
     }
     const size_t N = numel();
-    const float inv_n = 1.0f / static_cast<float>(N);
-    // 同 sum()：展平前先连续化，避免对非连续输入按错乱布局读取
     std::optional<Tensor> materialized;
     if (!is_contiguous()) materialized.emplace(contiguousRaw());
-    const Tensor& flat_src = materialized ? *materialized : *this;
-    Tensor flat_this = flat_src.reshapeNoGrad({N});
-    // This private reduction input is consumed only by the numeric kernel.
-    // SumNode / MeanNode below own the original edge.
-    flat_this.detach_autograd();
-    flat_this.set_requires_grad(false);
-    Tensor ones_1d(ShapeTag{}, ctorch::TensorAxis{N}, _dtype, _device,
-                   _device != DeviceType::kCPU || _dtype != DType::kFloat);
-    ones_1d.ones();
-    // A private rank-zero FP32 result needs one scalar multiply. Dispatching
-    // it as an inference op after removing the redundant inner graph would
-    // submit a standalone JIT job. Keep the dot result read-only and preserve
-    // its rank. Other devices and layouts retain their usual dispatch.
-    Tensor total = flat_this.dot(ones_1d);
-    Tensor result = _device == DeviceType::kCPU && _dtype == DType::kFloat &&
-                    total.dim() == 0 && total.dtype() == DType::kFloat
-                  ? Tensor(total.item<float>() * inv_n)
-                  : total * inv_n;
+    const Tensor& src = materialized ? *materialized : *this;
+    Tensor result = [&] {
+        if (stableCPU(src)) {
+            Tensor out(ShapeTag{}, {}, _dtype, _device, false);
+            reduceDenseCPU(src,1,N,1,out,true);
+            return out;
+        }
+        Tensor flat=src.reshapeNoGrad({N});
+        flat.detach_autograd();
+        flat.set_requires_grad(false);
+        Tensor ones(ShapeTag{}, ctorch::TensorAxis{N}, _dtype, _device);
+        ones.ones();
+        return flat.dot(ones)*(1.0f/static_cast<float>(N));
+    }();
 
     if (AutoGrad::EnableGrad && requires_grad()) {
         auto result_ptr = std::make_shared<Tensor>(result);
@@ -2290,7 +2358,7 @@ Tensor Tensor::mean(int dim, bool keepdim) const {
     }
     if (output_shape.empty()) output_shape = {1};
 
-    Tensor result(ShapeTag{}, output_shape, _dtype, _device);
+    Tensor result(ShapeTag{}, output_shape, _dtype, _device, !stableCPU(src));
 
 #ifdef __APPLE__
     if (_device == DeviceType::kMPS) {
@@ -2309,7 +2377,10 @@ Tensor Tensor::mean(int dim, bool keepdim) const {
     const size_t pre_dim_stride = dim_size * post_dim_elements;
     const float inv_dim         = 1.0f / static_cast<float>(dim_size);
 
-    switch (_dtype) {
+    // Preserve the historical empty-axis behavior of each dtype/backend.
+    if (stableCPU(src) && dim_size) {
+        reduceDenseCPU(src,pre_dim_elements,dim_size,post_dim_elements,result,true);
+    } else switch (_dtype) {
     case DType::kFloat: {
         const float *data  = src.data_read<float>();
         float *result_data = result.data_write<float>();
@@ -2373,20 +2444,7 @@ Tensor Tensor::mean(int dim, bool keepdim) const {
 }
 
 Tensor Tensor::mean(const std::vector<int> &dims, bool keepdim) const {
-    // [Fix 2026-09-06] 此前 mean(dims) 只有声明无实现(调用即链接错误)。
-    // 与 sum(dims) 同构: 第一级直接对 *this 归约(避免拷贝 GradAccumulator 断链),
-    // 后续降序逐个 mean(dim), 每级挂 DimReduceNode → 反向链完整。
-    if (dims.empty()) {
-        return mean();
-    }
-    std::vector<int> sorted_dims = dims;
-    std::sort(sorted_dims.begin(), sorted_dims.end(), std::greater<int>());
-
-    Tensor result = mean(sorted_dims[0], keepdim);
-    for (size_t i = 1; i < sorted_dims.size(); ++i) {
-        result = result.mean(sorted_dims[i], keepdim);
-    }
-    return result;
+    return reduceAxes(*this,dims,keepdim,true);
 }
 
 Tensor Tensor::clamp(float min_val, float max_val) const {

@@ -9,6 +9,9 @@
 #include "Tensor.h"
 #include "Ctools.h"
 #include "kernels/CPU-SIMD/ReduceSIMD.h"
+#include "kernels/CPU/StableReduce.h"
+
+using ctorch::kernels::cpu::meanGradient;
 
 using ctorch::kernels::simd::fill_f32;
 
@@ -32,11 +35,25 @@ std::vector<GradPack> MeanNode::backward(const std::vector<Tensor>& downStreamGr
         return ret;
     }
     const Tensor& input = _inputs[0];
+    if (input.device()==DeviceType::kCPU && input.dtype()==DType::kDouble) {
+        const auto& incoming=downStreamGrads[0];
+        const auto n=input.numel();
+        if (!n) return ret;
+        double g=incoming.dtype()==DType::kDouble ? incoming.data_read<double>()[0]
+                                                   : incoming.data_read<float>()[0];
+        g=meanGradient(g,n);
+        Tensor grad(ShapeTag{},input.sizes(),input.dtype(),input.device(),false);
+        std::fill_n(grad.data_write<double>(),n,g);
+        ct::autograd::detail::emit(*this,ret,0,std::move(grad));
+        return ret;
+    }
     const float* gdata = downStreamGrads[0].data_read<float>();
     if (!gdata || input.numel() == 0) {
         return ret;
     }
-    float g = gdata[0] / static_cast<float>(input.numel());  // dL/dc / n
+    const float g = input.device()==DeviceType::kCPU
+        ? meanGradient(gdata[0],input.numel())
+        : gdata[0] / static_cast<float>(input.numel());
 
     // 全 reduce 反向: 把 g/n 广播(填满)到输入形状, NEON 4-wide 填充
     Tensor grad_input(ShapeTag{}, input.sizes(), input.dtype(), input.device(),

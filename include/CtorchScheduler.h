@@ -148,74 +148,10 @@ class CtorchScheduler{
     // =====================================================
 
     #ifndef CT_DISABLE_C3
-    // ======================= 区域融合 trace =======================
-
-    /// 区域融合 trace：记录 dispatch 的 op 类型序列，用于 rolling hash 匹配
-    std::vector<op> region_trace_;
-    mutable std::mutex region_trace_mutex_;
-
-    // ======================= 区域融合（Region Fusion） =======================
-
-    enum class PrewalkState {
-        kIdle,          // 不在预走模式
-        kPrewalking,    // 预走进行中
-        kFallback       // 预走失败，回退 eager
-    };
-
-    /// 预走缓存项
-    struct PrewalkEntry {
-        op op_type;
-        std::vector<Tensor> original_inputs;  // 原始输入（非占位符）
-    };
-
-    PrewalkState prewalk_state_ = PrewalkState::kIdle;
-    // [Dev 2026-08-11] prewalk_cache_ 固定容量环形缓冲：
-    //   - 消除 std::vector 每次 push_back 的 realloc + erase(begin()) 的 O(n) 前移
-    //   - prewalk_cache_head_ 指向最旧元素物理下标，prewalk_cache_count_ 为有效元素数
-    //   - 逻辑下标 0 = 最旧，prewalkAt(logical) = 物理下标
-    // [HPC 2026-08-11] kPrewalkCacheCapacity=8 是 2 的幂，取模改写为位与：
-    //   %8 → &7，消除整数除法（慢约 20-50 cycles），纯位运算无分支。
-    static constexpr size_t kPrewalkCacheCapacity = 8;
-    static constexpr size_t kPrewalkCacheMask   = kPrewalkCacheCapacity - 1;
-    static_assert((kPrewalkCacheCapacity & kPrewalkCacheMask) == 0,
-                  "kPrewalkCacheCapacity must be a power of two for & mask");
-    std::array<PrewalkEntry, kPrewalkCacheCapacity> prewalk_cache_;
-    size_t prewalk_cache_head_ = 0;
-    size_t prewalk_cache_count_ = 0;
-    PrewalkEntry& prewalkAt(size_t logical_idx) {
-        return prewalk_cache_[(prewalk_cache_head_ + logical_idx) & kPrewalkCacheMask];
-    }
-    const PrewalkEntry& prewalkAt(size_t logical_idx) const {
-        return prewalk_cache_[(prewalk_cache_head_ + logical_idx) & kPrewalkCacheMask];
-    }
-    // [Fix 2026-09-10 §4.95 P1-11] 按值持有: registry 返回裸指针在后台 install
-    // rehash 后失效(悬垂), 改为锁内拷贝出的 optional<RegionEntry>
-    std::optional<ct::c3::RegionEntry> matched_region_;
-    size_t prewalk_pos_ = 0;  // 当前预走到的位置（在 region 的 op_seq 中）
-    // [Prewalk] 缓存 region 执行所需的 external inputs（按 dispatch 顺序追加）
-    std::vector<Tensor> prewalk_external_inputs_;
-
-    /// 缓存上次匹配的 region，避免空闲模式重复计算 hash
-    ct::c3::RegionEntry* cached_region_ = nullptr;
-    uint64_t cached_hash_ = 0;
-
-    /// 执行区域融合预走检查
-    /// @return 非空：区域融合结果（占位符/region 执行结果/回退结果）
-    ///         nullopt：继续正常 eager dispatch
-    std::optional<Tensor> tryRegionDispatch(op op_type,
-                                            const Tensor* inputs, size_t num_inputs,
-                                            DeviceType dev);
-
-    /// 计算 op 的输出形状（用于预走占位符）
-    std::vector<size_t> computeOutputShape(op op_type,
-                                           const Tensor* inputs, size_t num_inputs) const;
-
-    /// [Prewalk] 物化某个中间 op 的占位符：用 eager kernel 重算该 op 的真实值。
-    /// @details 供 LazyMaterializer 闭包调用。通过 data_read() 读取输入时，
-    ///          会自动链式物化上游占位符（幂等）。返回重算结果。
-    Tensor eagerMaterializeOp(op op_type,
-                              const std::vector<Tensor>& inputs,
-                              DeviceType dev);
+    // A region advances only via the actual previous value. Neither mutable
+    // prewalk state nor a tail trace is shared between clients of the scheduler.
+    std::optional<Tensor> tryRegionDispatch(op kind,const Tensor& lhs,
+                                            const Tensor* rhs,DeviceType dev);
 #endif
 
 private:
@@ -367,6 +303,12 @@ public:
 
     template <op OpType>
     inline Tensor dispatch(const Tensor& a, const Tensor& b) {
+        // MatMul's CPU implementation consumes strides directly (including
+        // the Accelerate transpose flags). Other CPU kernels read dense data.
+        if constexpr (OpType!=op::MatMul) {
+            if (a.device()==DeviceType::kCPU && (!a.is_contiguous() || !b.is_contiguous())) [[unlikely]]
+                return dispatch(a,b,OpType);
+        }
         if (g_in_recomputation) {
             DeviceType target_dev = getTargetDevice(a, b);
             BinaryKernelFunc func = selectBestBinary(OpType, target_dev, binary_kernels_);
@@ -375,17 +317,6 @@ public:
             }
             return func(a, b);
         }
-#ifndef CT_DISABLE_C3
-        // [区域融合] 快速路径：预走模式中跳过 dtype/shape 检查，直接调用 tryRegionDispatch
-        if (prewalk_state_ == PrewalkState::kPrewalking && ct::c3::regionFusionEnabled()
-                && ct::detail::isRegionCandidateOp(OpType)) {
-            std::array<Tensor, 2> region_in = {Tensor::saveForBackward(a), Tensor::saveForBackward(b)};
-            auto region_result = tryRegionDispatch(OpType, region_in.data(), region_in.size(), getTargetDevice(a, b));
-            if (region_result.has_value()) {
-                return std::move(region_result.value());
-            }
-        }
-#endif
 #ifdef C3_DISPATCH_TIMING
         static int64_t g_dtype_ns = 0, g_shape_ns = 0, g_dev_ns = 0, g_vec_ns = 0, g_region_ns = 0;
         static int64_t g_c3_ns = 0, g_fused_ns = 0, g_hotpath_ns = 0, g_select_ns = 0, g_kernel_ns = 0;
@@ -430,14 +361,15 @@ public:
 
         #ifndef CT_DISABLE_C3
         // [区域融合] 预走/匹配检查
-        if (ct::c3::regionFusionEnabled() && ct::detail::isRegionCandidateOp(OpType)) {
-            std::array<Tensor, 2> region_inputs = {Tensor::saveForBackward(a), Tensor::saveForBackward(b)};
+        const bool installed = ct::c3::RegionFusionRegistry::getInstance().installedCountNoLock()!=0;
+        if (installed && !ct::detail::g_in_backward() &&
+            ct::c3::regionFusionEnabled() && ct::detail::isRegionCandidateOp(OpType)) {
 #ifdef C3_DISPATCH_TIMING
             t1 = std::chrono::high_resolution_clock::now();
             g_vec_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
             t0 = t1;
 #endif
-            auto region_result = tryRegionDispatch(OpType, region_inputs.data(), region_inputs.size(), target_dev);
+            auto region_result = tryRegionDispatch(OpType,a,&b,target_dev);
 #ifdef C3_DISPATCH_TIMING
             t1 = std::chrono::high_resolution_clock::now();
             g_region_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
@@ -465,11 +397,12 @@ public:
         // 方案 A：autograd 追踪区域（输入 requires_grad）也跳过单 kernel 注入，
         // 避免 Eager→JIT 混合轨迹破坏训练一致性。
         // DEBT-NEW-7 H2 fix 计数器:c3_attemptable + in_autograd 时记录 bypass
-        const bool c3_attemptable = !ct::detail::c3SingleKernelDisabled() &&
-                                    !ct::detail::c3OpDisabled(static_cast<int>(OpType));
+        // An inference-only registration must not replace a tracked GEMM
+        // (including PAIR/WIDE) or a backward operation. The backward graph
+        // has its own layout-checked compiler and independent policy.
         const bool in_autograd = ct::detail::inAutogradScope(a.requires_grad(), b.requires_grad());
-        // [实验] 直接允许 autograd scope 内执行单 kernel，不再 bypass
-        // 之前的"Eager→JIT 混合轨迹破坏训练一致性"假设需实测验证
+        const bool c3_attemptable = !in_autograd &&
+            !ct::detail::c3SingleKernelDisabled() && !ct::detail::c3OpDisabled(static_cast<int>(OpType));
         if (c3_attemptable) {
             auto c3_result = ct::c3::C3KernelRegistry::getInstance().tryExecute(OpType, a, b);
             if (c3_result.has_value()) {
@@ -577,39 +510,7 @@ public:
         ct::c3::runtime::eager(int(OpType), c3_attemptable,
             ct::c3::runtime::tracing() ? ct::c3::C3KernelRegistry::computeFastHash(
                 OpType, target_dev, a.shape(), b.shape()) : 0, eager_start, eager_end);
-        // 记录到区域融合 trace + 同步更新 prewalk_cache_
-        {
-            std::lock_guard<std::mutex> lk(region_trace_mutex_);
-            region_trace_.push_back(OpType);
-            // 限制 trace 最大长度，防止 O(n) 哈希计算和内存膨胀
-            if (region_trace_.size() > 64) {
-                region_trace_.erase(region_trace_.begin());
-            }
 
-            // DEBT-NEW-7:同步更新 prewalk_cache_（region fusion match 用）,
-            // 按 buildFusedGraph 约定只缓存每个 dispatch 的 external inputs:
-            //   - MatMul: 2 external（区域入口）
-            //   - 二元非 MatMul: 1 external（inputs[0] 是 chain）
-            //   - 一元: 0 external（input 是 chain）
-            // [Dev 2026-08-11] 环形缓冲 push: 固定容量, 无 realloc / erase(begin()) 前移
-            auto& entry=prewalkAt(prewalk_cache_count_);
-            entry.original_inputs.clear();
-            entry.op_type = OpType;
-            if constexpr (OpType == op::MatMul) {
-                entry.original_inputs.reserve(2);
-                entry.original_inputs.emplace_back(Tensor::saveForBackward(a));
-                entry.original_inputs.emplace_back(Tensor::saveForBackward(b));
-            } else if constexpr (OpType == op::Add || OpType == op::Sub ||
-                                 OpType == op::Mul || OpType == op::Div ||
-                                 OpType == op::CE) {
-                entry.original_inputs.emplace_back(Tensor::saveForBackward(b));
-            }
-            if (prewalk_cache_count_ < kPrewalkCacheCapacity) {
-                ++prewalk_cache_count_;
-            } else {
-                prewalk_cache_head_ = (prewalk_cache_head_ + 1) & kPrewalkCacheMask;
-            }
-        }
 #endif
 
         return result;
@@ -617,6 +518,8 @@ public:
 
     template <op OpType>
     inline Tensor dispatch(const Tensor& a) {
+        if (a.device()==DeviceType::kCPU && !a.is_contiguous()) [[unlikely]]
+            return dispatch(a,OpType);
         if (g_in_recomputation) {
             DeviceType target_dev = a.device();
             UnaryKernelFunc func = selectBestUnary(OpType, target_dev, unary_kernels_);
@@ -633,23 +536,15 @@ public:
             fprintf(stderr, "] tid=%zu\n", a.id());
         }
 #endif
-#ifndef CT_DISABLE_C3
-        // [区域融合] 快速路径：预走模式中跳过检查，直接调用 tryRegionDispatch
-        if (prewalk_state_ == PrewalkState::kPrewalking && ct::c3::regionFusionEnabled()
-                && ct::detail::isRegionCandidateOp(OpType)) {
-            auto region_result = tryRegionDispatch(OpType, &a, 1, a.device());
-            if (region_result.has_value()) {
-                return std::move(region_result.value());
-            }
-        }
-#endif
 
         DeviceType target_dev = a.device();
 
 #ifndef CT_DISABLE_C3
         // [区域融合] 预走/匹配检查
-        if (ct::c3::regionFusionEnabled() && ct::detail::isRegionCandidateOp(OpType)) {
-            auto region_result = tryRegionDispatch(OpType, &a, 1, target_dev);
+        const bool installed = ct::c3::RegionFusionRegistry::getInstance().installedCountNoLock()!=0;
+        if (installed && !ct::detail::g_in_backward() &&
+            ct::c3::regionFusionEnabled() && ct::detail::isRegionCandidateOp(OpType)) {
+            auto region_result = tryRegionDispatch(OpType,a,nullptr,target_dev);
             if (region_result.has_value()) {
                 return std::move(region_result.value());
             }
@@ -662,10 +557,12 @@ public:
         // 方案 A：autograd 追踪区域（输入 requires_grad）也跳过单 kernel 注入，
         // 避免 Eager→JIT 混合轨迹破坏训练一致性。
         // DEBT-NEW-7 H2 fix 计数器:unary 版（b=false 因 unary 无第二输入）
-        const bool c3_attemptable_u = !ct::detail::c3SingleKernelDisabled() &&
-                                      !ct::detail::c3OpDisabled(static_cast<int>(OpType));
+        // An inference-only registration must not replace a tracked GEMM
+        // (including PAIR/WIDE) or a backward operation. The backward graph
+        // has its own layout-checked compiler and independent policy.
         const bool in_autograd_u = ct::detail::inAutogradScope(a.requires_grad(), false);
-        // [实验] 直接允许 autograd scope 内执行单 kernel，不再 bypass
+        const bool c3_attemptable_u = !in_autograd_u &&
+            !ct::detail::c3SingleKernelDisabled() && !ct::detail::c3OpDisabled(static_cast<int>(OpType));
         if (c3_attemptable_u) {
             auto c3_result = ct::c3::C3KernelRegistry::getInstance().tryExecuteUnary(OpType, a);
             if (c3_result.has_value()) {
@@ -738,25 +635,7 @@ public:
         ct::c3::runtime::eager(int(OpType), c3_attemptable_u,
             ct::c3::runtime::tracing() ? ct::c3::C3KernelRegistry::computeFastHash(
                 OpType, target_dev, a.shape(), {}) : 0, eager_start, eager_end);
-        // 记录到区域融合 trace + 同步更新 prewalk_cache_
-        {
-            std::lock_guard<std::mutex> lk(region_trace_mutex_);
-            region_trace_.push_back(OpType);
-            if (region_trace_.size() > 64) {
-                region_trace_.erase(region_trace_.begin());
-            }
 
-            // DEBT-NEW-7:同步更新 prewalk_cache_。一元 op 的 input 是 chain,无 external
-            // [Dev 2026-08-11] 环形缓冲 push
-            auto& entry=prewalkAt(prewalk_cache_count_);
-            entry.original_inputs.clear();
-            entry.op_type = OpType;
-            if (prewalk_cache_count_ < kPrewalkCacheCapacity) {
-                ++prewalk_cache_count_;
-            } else {
-                prewalk_cache_head_ = (prewalk_cache_head_ + 1) & kPrewalkCacheMask;
-            }
-        }
 #endif
 
         return result;

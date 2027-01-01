@@ -152,7 +152,8 @@ private:
         printf(" \\______/    \\__|    \\______/ \\__|  \\__| \\______/ \\__|  \\__|\n");
         printf("============================================================\n");
         printf("Version RC Public 1.0\n");
-        ctorch_sleep(500);
+        // First use can be inside call_once on a dispatch or timeout thread.
+        // Printing this banner must never deliberately delay those callers.
         // printf(ESC_END);
 
         // CUDA 信息

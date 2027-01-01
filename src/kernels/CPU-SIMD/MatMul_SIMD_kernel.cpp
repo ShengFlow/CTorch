@@ -17,6 +17,9 @@
 #ifdef __APPLE__
 #define ACCELERATE_NEW_LAPACK
 #include <Accelerate/Accelerate.h>
+#ifdef CT_FP32_TRAIN_GEMM
+#include "TrainingGemm.h"
+#endif
 #endif
 
 #ifdef __APPLE__
@@ -94,6 +97,13 @@ Tensor MatMul_SIMD_kernel(const Tensor& a, const Tensor& b) {
             // 两输入均能映射为连续/转置视图 → cblas_sgemm 直读，零拷贝
             CBLAS_TRANSPOSE cta = transA ? CblasTrans : CblasNoTrans;
             CBLAS_TRANSPOSE ctb = transB ? CblasTrans : CblasNoTrans;
+#ifdef CT_FP32_TRAIN_GEMM
+            if (k>1 && AutoGrad::EnableGrad && (a.requires_grad() || b.requires_grad())) {
+                ctorch::kernels::cpu::trainingGemm(pa,pb,result.data_write<float>(),
+                                                   m,k,n,transA,transB,lda,ldb);
+                return result;
+            }
+#endif
             cblas_sgemm(CblasRowMajor, cta, ctb,
                         (int)m, (int)n, (int)k,
                         1.0f, pa, lda, pb, ldb,

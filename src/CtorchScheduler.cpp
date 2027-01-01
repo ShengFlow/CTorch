@@ -412,6 +412,17 @@ Tensor CtorchScheduler::dispatch(const Tensor& a, const Tensor& b, op op_type) {
     if (target_kernel == nullptr) {
         CtorchError::throwException(ErrorPlatform::kGENERAL,ErrorType::PLATFORM_API,"Ctorch_Scheduler: 没有可用的Kernel");
     }
+    if (target_dev==DeviceType::kCPU && op_type!=op::MatMul) {
+        // The caller's AutoGrad wrapper still records the original view.
+        // Conversion here is only an internal, short-lived kernel binding.
+        if (!a.is_contiguous()) {
+            auto left=a.contiguousRaw();
+            if (&a==&b) return target_kernel(left,left);
+            if (!b.is_contiguous()) return target_kernel(left,b.contiguousRaw());
+            return target_kernel(left,b);
+        }
+        if (!b.is_contiguous()) return target_kernel(a,b.contiguousRaw());
+    }
     return target_kernel(a, b);
 }
 
@@ -422,6 +433,8 @@ Tensor CtorchScheduler::dispatch(const Tensor& a, op op_type) {
     if (target_kernel == nullptr) {
         CtorchError::throwException(ErrorPlatform::kGENERAL,ErrorType::PLATFORM_API,"Ctorch_Scheduler: 没有可用的Kernel");
     }
+    if (target_dev==DeviceType::kCPU && !a.is_contiguous())
+        return target_kernel(a.contiguousRaw());
     return target_kernel(a);
 }
 
@@ -483,8 +496,8 @@ Tensor CtorchScheduler::dispatch_softmax(const Tensor& a, int dim) {
 
 #ifndef CT_DISABLE_C3
 // ---------------------------------------------------------------------------
-// [Prewalk 归因] C3_PREWALK=0 停用 prewalk 首 op 启动路径（保留原“末尾 op 匹配”
-// 路径），用于归因 prewalk 相对旧路径的净收益。C3_PREWALK_DIAG=1 打开物化采样。
+// C3_PREWALK=0 prevents registration-driven speculation. A history of
+// operator names alone cannot prove an unmodified dependency.
 static bool prewalkStartEnabled() {
     static const bool v = ([] {
         const char* e = std::getenv("C3_PREWALK");
@@ -492,57 +505,63 @@ static bool prewalkStartEnabled() {
     })();
     return v;
 }
-static bool prewalkDiagEnabled() {
-    static const bool v = ([] {
-        const char* e = std::getenv("C3_PREWALK_DIAG");
-        return e && std::string(e) == "1";
-    })();
-    return v;
-}
-// ============================================================================
-// 惰性物化的 eager 重算实现
-// ============================================================================
-// 物化某个中间 op 的占位符：用 eager kernel 重算该 op 的真实值。
-// 供 LazyMaterializer 闭包调用（Eager 重算的值仅供 backward 读 forward 中间值用，
-// 唯一触发点是 placeholder 的 data_read()）。重算期间置位 g_in_recomputation，避免再次进入 C3
-// region fusion / 热路径注入，形成递归死循环。
-Tensor CtorchScheduler::eagerMaterializeOp(op op_type,
-                                           const std::vector<Tensor>& inputs,
-                                           DeviceType /*dev*/) {
-    if (prewalkDiagEnabled()) {
-        static std::atomic<size_t> cnt{0};
-        if ((++cnt) % 1000 == 1)
-            fprintf(stderr, "[PREWALK-DIAG] materialize op=%d inputs=%zu\n",
-                    (int)op_type, inputs.size());
-    }
-    struct RecomputeGuard {
-        RecomputeGuard() { g_in_recomputation = true; }
-        ~RecomputeGuard() { g_in_recomputation = false; }
-    } guard;
+namespace {
+// A continuation belongs to the exact intermediate value, never to the
+// scheduler or the last sequence seen by a thread. Only external operands
+// are copied and every fork shares the old immutable snapshots.
+struct RegisteredPlan {
+    std::vector<Tensor> inputs;
+    std::weak_ptr<ct::c3::CompiledKernel> kernel;
+    uint64_t generation;
+    op activation;
+    size_t rows,cols;
+    ctorch::TensorAxis bias;
 
-    // 二元算子（含 MatMul/Add/Sub/Mul）：走 eager 二元 kernel
-    if (inputs.size() >= 2) {
-        return dispatch(inputs[0], inputs[1], op_type);
+    Tensor eager() const {
+        struct Replay {
+            bool saved=g_in_recomputation;
+            Replay(){ g_in_recomputation=true; }
+            ~Replay(){ g_in_recomputation=saved; }
+        } guard;
+        auto& s=CtorchScheduler::getInstance();
+        auto mm=s.dispatch<op::MatMul>(inputs[0],inputs[1]);
+        if(inputs.size()==2)return mm;
+        return s.dispatch<op::Add>(mm,inputs[2]);
     }
-    // 一元算子（ReLU/Sigmoid/Tanh）：走 eager 一元 kernel
-    if (inputs.size() == 1) {
-        return dispatch(inputs[0], op_type);
+};
+struct RegisteredValue final : ct::c3::PendingStorage {
+    std::mutex mutex;
+    std::shared_ptr<const RegisteredPlan> plan;
+    std::optional<Tensor> result;
+    explicit RegisteredValue(std::shared_ptr<const RegisteredPlan> p):plan(std::move(p)){}
+    char* resolve() override {
+        std::lock_guard lock(mutex);
+        if(plan) {
+            result.emplace(plan->eager());
+            plan.reset(); // every read, write or view access ends fusion
+        }
+        return reinterpret_cast<char*>(result->data_write<float>());
     }
-    // 输入不完整：返回空张量（data_read 会判定物化失败 => nullptr）
-    return Tensor();
+    std::shared_ptr<const RegisteredPlan> prefix() {
+        std::lock_guard lock(mutex);
+        return plan;
+    }
+};
+Tensor delayRegistered(std::shared_ptr<const RegisteredPlan> plan) {
+    Tensor t(PlaceholderTag{},{plan->rows,plan->cols},DType::kFloat,DeviceType::kCPU);
+    auto holder=std::make_shared<RegisteredValue>(std::move(plan));
+    t.storage()=Storage(std::shared_ptr<char>(&ct::c3::pendingMarker,
+                         ct::c3::PendingOwner{std::move(holder)}),t.numel(),DType::kFloat);
+    return t;
 }
-#endif // CT_DISABLE_C3
-// Prewalk 状态机（三态）：
-//   kIdle → 检查当前 op 是否是某 region 的首个 op → 设 kPrewalking + 返回 placeholder
-//   kPrewalking → 中间 op: 验证 op_seq 匹配 + 缓存 external inputs + 返回 placeholder
-//                → 末尾 op: 执行融合 kernel, 恢复 kIdle, 返回真实结果
-//                → 不匹配: 设 kFallback, 返回 nullopt (dispatch 走 eager)
-//   kFallback → 重置 kIdle, 返回 nullopt
-//
-// 同时保留原有的"末尾 op 匹配"路径作为 kIdle 时的 fallback（向后兼容）。
-#ifndef CT_DISABLE_C3
+bool regionOperand(const Tensor& t) {
+    return !t.requires_grad() && t.device()==DeviceType::kCPU && t.dtype()==DType::kFloat &&
+           !t.isLazyBox() && t.is_contiguous() && !t.storage_offset() &&
+           !t.storage().empty() && t.numel()==t.storage().size();
+}
+}
 std::optional<Tensor> CtorchScheduler::tryRegionDispatch(
-    op op_type, const Tensor* inputs, size_t num_inputs, DeviceType /*dev*/) {
+    op op_type, const Tensor& a, const Tensor* b, DeviceType dev) {
 #ifdef CT_PROFILE_PERF
     auto _t0 = std::chrono::steady_clock::now();
     struct PerfGuard {
@@ -584,447 +603,70 @@ std::optional<Tensor> CtorchScheduler::tryRegionDispatch(
         }
     } _rdseg_guard(&_rdseg);
 
-    // [RD 优化 2026-08-27] backward 期间直接短路：反向传播由 MIMO 融合 kernel 全覆盖（fusion_hit=0），
-    // backward 的候选 op（grad_W/grad_X/Add）尝试 forward region 全部落空，纯浪费的调度开销。
-    // region 只在 forward 命中，短路安全（acc 验证 97.18% 零回归）。
-    if (ct::detail::g_in_backward()) {
-        _rdseg = RdSeg::EARLY;
-        return std::nullopt;
+    _rdseg=RdSeg::EARLY;
+    if(!prewalkStartEnabled() || dev!=DeviceType::kCPU || ct::detail::g_in_backward() ||
+       !regionOperand(a) || (b && !regionOperand(*b)))return {};
+    auto& registry=ct::c3::RegionFusionRegistry::getInstance();
+    const auto epoch=registry.generation();
+    if(op_type==op::MatMul) {
+        if(!b || !registry.mayMatchAsFirstOp(op_type) || a.sizes().size()!=2 ||
+           b->sizes().size()!=2 || a.sizes()[1]!=b->sizes()[0])return {};
+        std::array<ctorch::ShapeView,2> shapes{a.shape_view(),b->shape_view()};
+        auto r=registry.findRegionByFirstOp(op_type,shapes);
+        if(!r || !r->kernel || !r->active || !r->cost.worthwhile)return {};
+        const auto& ops=r->op_seq;
+        if((ops.size()!=2 && ops.size()!=3) || ops.front()!=op::MatMul ||
+           (ops.size()==3 && ops[1]!=op::Add) ||
+           (ops.back()!=op::ReLU && ops.back()!=op::Sigmoid && ops.back()!=op::SiLU))return {};
+        const auto m=a.sizes()[0],k=a.sizes()[1],n=b->sizes()[1];
+        const auto& dims=r->input_shapes;
+        if(!m || !k || !n || dims.size()<4 || dims[0]!=m || dims[1]!=k ||
+           dims[2]!=k || dims[3]!=n || r->num_external_inputs!=ops.size())return {};
+        auto p=std::make_shared<RegisteredPlan>();
+        if(ops.size()==3) {
+            if(dims.size()==5 && dims[4]==n)p->bias=ctorch::TensorAxis{n};
+            else if(dims.size()==6 && dims[4]==m && dims[5]==n)p->bias=ctorch::TensorAxis{m,n};
+            else return {};
+        } else if(dims.size()!=4)return {};
+        p->generation=epoch;p->kernel=r->kernel;
+        p->rows=m;p->cols=n;p->activation=ops.back();
+        p->inputs.reserve(2);
+        p->inputs.emplace_back(a.detach());
+        p->inputs.emplace_back(b==&a?p->inputs[0].shallow():b->detach());
+        _rdseg=RdSeg::PREWALK_START;
+        return delayRegistered(std::move(p));
     }
-    auto& registry = ct::c3::RegionFusionRegistry::getInstance();
-    if (registry.installedCountNoLock() == 0) {
-        _rdseg = RdSeg::EARLY;
-        return std::nullopt;
+    const auto pending=a.storage().pendingValue();
+    auto* owner=dynamic_cast<RegisteredValue*>(pending.get());
+    if(!owner)return {};
+    auto p=owner->prefix();
+    if(!p || p->generation!=epoch || a.sizes().size()!=2 ||
+       p->rows!=a.sizes()[0] || p->cols!=a.sizes()[1])return {};
+    if(p->inputs.size()==2 && !p->bias.empty()) {
+        if(op_type!=op::Add || !b || b->sizes()!=p->bias)return {};
+        // No lock is held across a read of another pending value.
+        auto extended=std::make_shared<RegisteredPlan>(*p);
+        extended->inputs.emplace_back(b->detach());
+        _rdseg=RdSeg::PREWALK_MID;
+        return delayRegistered(std::move(extended));
     }
-
-    // ================================================================
-    // Prewalk 状态机
-    // ================================================================
-
-    // --- kPrewalking: 正在预走 region ---
-    if (prewalk_state_ == PrewalkState::kPrewalking && matched_region_) {
-        _rdseg = RdSeg::PREWALK_MID;
-        const auto& seq = matched_region_->op_seq;
-        size_t next_pos = prewalk_pos_ + 1;
-
-        // 检查 op 类型是否匹配 region 的下一个 op
-        if (next_pos < seq.size() && seq[next_pos] == op_type) {
-            prewalk_pos_ = next_pos;
-
-            // 缓存 external inputs (非 chain 输入)
-            // MatMul: 2 个 external (a, b)
-            // 二元非 MatMul: 1 个 external (inputs[1], inputs[0] 是 chain)
-            // 一元: 0 个 external
-            if (op_type == op::MatMul) {
-                for (size_t k = 0; k < num_inputs; ++k)
-                    prewalk_external_inputs_.push_back(inputs[k].shallow());
-            } else if (num_inputs > 1) {
-                prewalk_external_inputs_.push_back(inputs[1].shallow());
-            }
-
-            // 如果是最后一个 op → 执行融合 kernel
-            if (prewalk_pos_ == seq.size() - 1) {
-                _rdseg = RdSeg::PREWALK_END;
-                // 收集当前 op 的 external inputs
-                if (op_type == op::MatMul) {
-                    // 已经在上面加了
-                } else if (num_inputs > 1) {
-                    // 已经在上面加了
-                }
-
-                std::vector<size_t> out_shape = computeOutputShape(op_type, inputs, num_inputs);
-                if (out_shape.empty()) {
-                    prewalk_state_ = PrewalkState::kIdle;
-                    matched_region_.reset();
-                    prewalk_external_inputs_.clear();
-                    return std::nullopt;
-                }
-
-                // 预读取 external inputs 验证 data pointer
-                for (const auto& t : prewalk_external_inputs_) {
-                    if (!t.data_read<float>()) {
-                        prewalk_state_ = PrewalkState::kIdle;
-                        matched_region_.reset();
-                        prewalk_external_inputs_.clear();
-                        return std::nullopt;
-                    }
-                }
-
-                try {
-                    ct::c3::KernelShapeInfo shapes;
-                    if (!prewalk_external_inputs_.empty())
-                        shapes.lhs_shape = prewalk_external_inputs_.front().shape();
-                    if (prewalk_external_inputs_.size() > 1)
-                        shapes.rhs_shape = prewalk_external_inputs_[1].shape();
-                    shapes.out_shape = out_shape;
-                    shapes.fused_pattern = "prewalk-fusion";
-
-                    Tensor pre_act;
-                    Tensor kernel_result = ct::c3::C3KernelRegistry::getInstance()
-                        .executeFusedWithInputs(matched_region_->kernel,
-                                                prewalk_external_inputs_, shapes,
-                                                &pre_act);
-                    // Keep intermediate placeholders on their eager materialization path.
-                    // The hot-path graph exposes MatMul as its secondary output,
-                    // while the activation input may be MatMul + bias. Reusing it
-                    // here silently corrupts gradients when bias becomes nonzero.
-                    // Materialization preserves the actual intermediate value.
-                    // [Prewalk A]（既有诊断，仅记录不注入）
-                    if (!pre_act.storage().empty() && prewalkDiagEnabled()) {
-                        static std::atomic<size_t> pcnt{0};
-                        if ((++pcnt) % 1000 == 1)
-                            fprintf(stderr, "[PREWALK-DIAG] secondary preAct available sz=%zu (not preloaded)\n",
-                                    (size_t)pre_act.numel());
-                    }
-                    // 恢复状态
-                    prewalk_state_ = PrewalkState::kIdle;
-                    matched_region_.reset();
-                    prewalk_external_inputs_.clear();
-
-                    if (kernel_result.storage().empty()) {
-                        return std::nullopt;
-                    }
-                    // [forward 诊断] 统计 region prewalk 完成数（按 out_shape），受 C3_FWD_DIAG=1 控制，
-                    // 默认关闭避免高频加锁/插入的性能开销。
-                    static const bool fwd_pw_diag = [] {
-                        const char* e = std::getenv("C3_FWD_DIAG");
-                        return e && std::string(e) == "1";
-                    }();
-                    if (fwd_pw_diag) {
-                        static std::mutex mu;
-                        static std::unordered_map<std::string, uint64_t> g_pw_path;
-                        static uint64_t g_pw_total = 0;
-                        std::string key = std::to_string(out_shape[0]) + "x" +
-                                          (out_shape.size() > 1 ? std::to_string(out_shape[1]) : "1");
-                        uint64_t tot;
-                        {
-                            std::lock_guard<std::mutex> lk(mu);
-                            g_pw_path[key]++;
-                            tot = ++g_pw_total;
-                        }
-                        if (tot % 200 == 0 || tot <= 4) {
-                            std::lock_guard<std::mutex> lk(mu);
-                            std::string s;
-                            for (auto& kv : g_pw_path) s += " " + kv.first + "=" + std::to_string(kv.second);
-                            fprintf(stderr, "[PW-STAT] total=%llu:%s\n",
-                                    (unsigned long long)(tot), s.c_str());
-                        }
-                    }
-                    return kernel_result;
-                } catch (...) {
-                    prewalk_state_ = PrewalkState::kIdle;
-                    matched_region_.reset();
-                    prewalk_external_inputs_.clear();
-                    return std::nullopt;
-                }
-            }
-
-            // 中间 op: 返回 placeholder
-            std::vector<size_t> ph_shape = computeOutputShape(op_type, inputs, num_inputs);
-            if (ph_shape.empty()) {
-                prewalk_state_ = PrewalkState::kFallback;
-                return std::nullopt;
-            }
-            Tensor placeholder(PlaceholderTag{}, ph_shape, DType::kFloat, inputs[0].device());
-            std::vector<Tensor> captured_inputs;
-            for (size_t i = 0; i < num_inputs; ++i) {
-                captured_inputs.push_back(inputs[i].shallow());
-            }
-            auto mat_fn = [this, op_type, captured_inputs = std::move(captured_inputs)]() -> Tensor {
-                DeviceType dev = captured_inputs.empty()
-                    ? DeviceType::kCPU : captured_inputs[0].device();
-                return eagerMaterializeOp(op_type, captured_inputs, dev);
-            };
-            placeholder.setLazyMaterializer(std::make_shared<LazyMaterializer>(mat_fn));
-            return placeholder;
-        } else {
-            // op 不匹配 region 序列 → 回退
-            prewalk_state_ = PrewalkState::kFallback;
-            matched_region_.reset();
-            prewalk_external_inputs_.clear();
-            return std::nullopt;
-        }
-    }
-
-    // --- kFallback: 回退到 eager ---
-    if (prewalk_state_ == PrewalkState::kFallback) {
-        prewalk_state_ = PrewalkState::kIdle;
-        matched_region_.reset();
-        prewalk_external_inputs_.clear();
-        // 继续走下面的"末尾 op 匹配"路径
-    }
-
-    // --- kIdle: 检查是否是 region 首个 op → 启动 prewalk ---
-    // 直接开启 prewalk（训练+推理均生效）；C3_PREWALK=0 时退回到末尾 op 匹配路径
-    if (prewalk_state_ == PrewalkState::kIdle && prewalkStartEnabled()) {
-        if (registry.mayMatchAsFirstOp(op_type)) {
-            // Synchronous lookup only. RegionEntry owns its shape vectors.
-            ctorch::ShapeView axes[2];
-            const size_t count = (op_type == op::MatMul && num_inputs >= 2) ? 2 : (num_inputs ? 1 : 0);
-            for (size_t i = 0; i < count; ++i) axes[i] = inputs[i].shape_view();
-            const std::span<const ctorch::ShapeView> first_input_shapes(axes, count);
-
-            auto region = registry.findRegionByFirstOp(op_type, first_input_shapes);
-            // [forward 诊断] 打印每个首次出现的首个-op(MatMul) 形状与 region 命中/活跃状态，
-            // 用于核对 L1(784→256) 与 L2(256→128) 是否都被注册为融合 region。
-            static const bool fwd_mm_diag = []{ auto* e = std::getenv("C3_FWD_DIAG"); return e && std::string(e) == "1"; }();
-            if (fwd_mm_diag && op_type == op::MatMul && !first_input_shapes.empty()) {
-                static std::mutex mu;
-                static std::unordered_map<std::string, bool> seen;
-                std::string sk;
-                for (auto sh : first_input_shapes) { sk += std::to_string(sh.size()) + ":"; for (auto d : sh) sk += std::to_string(d) + "x"; sk += "|"; }
-                bool nfirst = false;
-                {
-                    std::lock_guard<std::mutex> lk(mu);
-                    if (!seen.count(sk)) { seen[sk] = true; nfirst = true; }
-                }
-                if (nfirst) {
-                    std::lock_guard<std::mutex> lk(mu);
-                    fprintf(stderr, "[MM-REGION] shapes=%s found=%d active=%d cost=%d\n",
-                            sk.c_str(), (region ? 1 : 0),
-                            (region ? (region->active ? 1 : 0) : 0),
-                            (region ? (region->cost.worthwhile ? 1 : 0) : 0));
-                }
-            }
-            if (region && region->active && region->cost.worthwhile) {
-                _rdseg = RdSeg::PREWALK_START;
-                // 启动 prewalk!
-                matched_region_ = region;
-                prewalk_pos_ = 0;
-                prewalk_state_ = PrewalkState::kPrewalking;
-                prewalk_external_inputs_.clear();
-
-                // 缓存首个 op 的 external inputs
-                if (op_type == op::MatMul) {
-                    for (size_t k = 0; k < num_inputs; ++k)
-                        prewalk_external_inputs_.push_back(inputs[k].shallow());
-                } else if (num_inputs > 1) {
-                    prewalk_external_inputs_.push_back(inputs[1].shallow());
-                }
-
-                // 如果 region 只有 1 个 op（不可能，min=2），直接执行
-                // 正常情况：返回 placeholder，等后续 op 到达后执行
-                std::vector<size_t> ph_shape = computeOutputShape(op_type, inputs, num_inputs);
-                if (ph_shape.empty()) {
-                    prewalk_state_ = PrewalkState::kFallback;
-                    matched_region_.reset();
-                    prewalk_external_inputs_.clear();
-                    return std::nullopt;
-                }
-                Tensor placeholder(PlaceholderTag{}, ph_shape, DType::kFloat, inputs[0].device());
-                std::vector<Tensor> captured_inputs;
-                for (size_t i = 0; i < num_inputs; ++i) {
-                    captured_inputs.push_back(inputs[i].shallow());
-                }
-                auto mat_fn = [this, op_type, captured_inputs = std::move(captured_inputs)]() -> Tensor {
-                    DeviceType dev = captured_inputs.empty()
-                        ? DeviceType::kCPU : captured_inputs[0].device();
-                    return eagerMaterializeOp(op_type, captured_inputs, dev);
-                };
-                placeholder.setLazyMaterializer(std::make_shared<LazyMaterializer>(mat_fn));
-                return placeholder;
-            }
-        }
-    }
-
-    // ================================================================
-    // 原有路径：末尾 op 匹配（向后兼容）
-    // 当 prewalk 没启动或 region 首个 op 不匹配时，走此路径
-    // ================================================================
-
-    // 第二道: 当前 op 不可能作为任何已注册 region 的末尾 op 时 O(1) 返回
-    if (!registry.mayMatchAsLastOp(op_type)) {
-        return std::nullopt;
-    }
-
-    // The writer recycles prewalk vectors. Keep the trace and all reads
-    // of the matching slots in the same lock, including the owning copy.
-    // Never enter a materializer or a JIT kernel with this mutex held.
-    std::unique_lock<std::mutex> snapshot(region_trace_mutex_);
-    std::vector<op> extended;
-    extended.reserve(region_trace_.size()+1);
-    extended.insert(extended.end(),region_trace_.begin(),region_trace_.end());
-    extended.push_back(op_type);
-    auto extended_prefix = ct::c3::RollingHash::computePrefixHashes(extended);
-    if (extended_prefix.size() < 2) {
-        return std::nullopt;
-    }
-
-    size_t current_pos = extended.size() - 1;
-
-    // DEBT-NEW-7:跟 installWithCost 一样,把 shape 混入 hash
-    uint64_t shape_hash = 0;
-    if (op_type == op::MatMul) {
-        if (num_inputs > 0) {
-            for (auto s : inputs[0].shape_view()) {
-                shape_hash = shape_hash * 31 + s + 1;
-            }
-        }
-    } else if (prewalk_cache_count_ > 0) {
-        for (size_t li = prewalk_cache_count_; li-- > 0;) {
-            const auto& e = prewalkAt(li);
-            if (e.op_type == op::MatMul && !e.original_inputs.empty()) {
-                for (auto s : e.original_inputs.front().shape_view()) {
-                    shape_hash = shape_hash * 31 + s + 1;
-                }
-                break;
-            }
-        }
-    }
-
-    // 向后匹配:从最长可能长度到最短
-    std::optional<ct::c3::RegionEntry> match;
-    for (size_t len = std::min<size_t>(current_pos + 1, 8); len >= 2 && !match; --len) {
-        size_t start = current_pos + 1 - len;
-        uint64_t op_hash = ct::c3::RollingHash::getSubHash(extended_prefix, start, current_pos);
-        uint64_t full_hash = op_hash ^ (shape_hash << 32);
-        auto candidate = registry.find(full_hash);
-        if (candidate && candidate->active && candidate->len == len) {
-            match = candidate;
-            break;
-        }
-    }
-    if (!match) {
-        return std::nullopt;
-    }
-
-    if (!match->cost.worthwhile) {
-        return std::nullopt;
-    }
-
-    // 从 prewalk_cache_ 取 external inputs
-    size_t needed = match->len - 1;
-    if (prewalk_cache_count_ < needed) {
-        return std::nullopt;
-    }
-
-    // shape 校验
-    if (!match->first_input_shapes.empty() && needed > 0) {
-        const auto& first_cached = prewalkAt(prewalk_cache_count_ - needed).original_inputs;
-        if (!first_cached.empty()) {
-            const auto& expected_shape = match->first_input_shapes.front();
-            const auto& actual_shape = first_cached.front().sizes();
-            if (expected_shape != actual_shape) {
-                return std::nullopt;
-            }
-        }
-    }
-
-    // 收集所有 external inputs
-    std::vector<Tensor> external_inputs;
-    for (size_t i = prewalk_cache_count_ - needed; i < prewalk_cache_count_; ++i) {
-        for (const auto& t : prewalkAt(i).original_inputs) {
-            external_inputs.push_back(t);
-        }
-    }
-    snapshot.unlock();
-    if (op_type == op::MatMul) {
-        for (size_t k = 0; k < num_inputs; ++k) external_inputs.push_back(inputs[k]);
-    } else if (num_inputs > 1) {
-        external_inputs.push_back(inputs[1]);
-    }
-
-    std::vector<size_t> out_shape = computeOutputShape(op_type, inputs, num_inputs);
-    if (out_shape.empty()) {
-        return std::nullopt;
-    }
-
-    for (const auto& t : external_inputs) {
-        if (!t.data_read<float>()) return std::nullopt;
-    }
-
-    try {
-        ct::c3::KernelShapeInfo shapes;
-        if (!external_inputs.empty()) shapes.lhs_shape = external_inputs.front().shape();
-        if (external_inputs.size() > 1) shapes.rhs_shape = external_inputs[1].shape();
-        shapes.out_shape = out_shape;
-        shapes.fused_pattern = "region-fusion";
-
-        Tensor kernel_result = ct::c3::C3KernelRegistry::getInstance()
-            .executeFusedWithInputs(match->kernel, external_inputs, shapes);
-        if (kernel_result.storage().empty()) {
-            return std::nullopt;
-        }
-        return kernel_result;
-    } catch (...) {
-        return std::nullopt;
-    }
-}
-
-std::vector<size_t> CtorchScheduler::computeOutputShape(
-    op op_type, const Tensor* inputs, size_t num_inputs) const {
-    // DEBT-NEW-7 region fusion 配套：每个 op 的真实输出 shape 计算
-    // 用于 prewalk 期间创建 placeholder Tensor(空 storage + LazyMaterializer)
-    if (num_inputs == 0) return {};
-
-    // 一元算子：输出 shape = 输入 shape
-    // [位掩码 2026-08-11] 一元算子集合 → 单 uint64 位掩码, O(1) 查表,
-    // 消除多条件 OR 的分支预测失败惩罚. computeOutputShape 在每次 dispatch
-    // 末尾 (prewalk_cache 记录) 调用于热路径, 位掩码化有真实收益.
-    // op 连续枚举 (0..kCount-1=27 < 64), 静态断言兜底.
-    static_assert(static_cast<size_t>(op::kCount) <= 64,
-                  "op::kCount exceeds uint64 bitmask capacity");
-    static constexpr uint64_t kUnaryOpMask =
-          (1ull << static_cast<size_t>(op::ReLU))
-        | (1ull << static_cast<size_t>(op::Tanh))
-        | (1ull << static_cast<size_t>(op::Sigmoid))
-        | (1ull << static_cast<size_t>(op::Neg))
-        | (1ull << static_cast<size_t>(op::Exp))
-        | (1ull << static_cast<size_t>(op::Log))
-        | (1ull << static_cast<size_t>(op::Abs))
-        | (1ull << static_cast<size_t>(op::GELU))
-        | (1ull << static_cast<size_t>(op::Softmax))
-        | (1ull << static_cast<size_t>(op::SiLU))   // PEL25 #6: SiLU 是单输入 unary, 加进 bitmask
-        | (1ull << static_cast<size_t>(op::Sqrt));  // 2026/9/17: Sqrt 同为单输入 unary
-    auto isUnary = [](op t) {
-        return (kUnaryOpMask >> static_cast<size_t>(t)) & 1ull;
-    };
-
-    if (isUnary(op_type) || num_inputs == 1) {
-        return inputs[0].sizes();
-    }
-
-    // 二元算子：分两类
-    const auto& a = inputs[0].sizes();
-    const auto& b = num_inputs > 1 ? inputs[1].sizes() : a;
-
-    if (op_type == op::MatMul) {
-        // [M, K] @ [K, N] → [M, N]（最常见的 2D matmul；高维暂不支持）
-        if (a.size() >= 2 && b.size() >= 2) {
-            return {a[a.size() - 2], b[b.size() - 1]};
-        }
-        return a;  // 退化 fallback
-    }
-
-    // 元素级（Add/Sub/Mul/Div/CE）：广播到较大 shape
-    if (a == b) return a;
-
-    // 简化广播：取两边维度的最大值（与 broadCast 逻辑对齐）
-    std::vector<size_t> out(std::max(a.size(), b.size()));
-    for (size_t i = 0; i < out.size(); ++i) {
-        size_t ad = (i < a.size()) ? a[a.size() - 1 - i] : 1;
-        size_t bd = (i < b.size()) ? b[b.size() - 1 - i] : 1;
-        out[out.size() - 1 - i] = std::max(ad, bd);
-    }
+    if(b || op_type!=p->activation)return {};
+    // Recheck publication at the last consumer. An in-flight invocation
+    // owns a lease, but a discarded tensor never keeps JIT code alive.
+    auto kernel=p->kernel.lock();
+    if(!kernel)return {};
+    if(registry.generation()!=epoch)return {};
+    _rdseg=RdSeg::PREWALK_END;
+    ct::c3::KernelShapeInfo info;
+    auto out=ct::c3::C3KernelRegistry::getInstance().executeFusedWithInputs(kernel,p->inputs,info);
+    if(out.storage().empty() || out.device()!=DeviceType::kCPU || out.dtype()!=DType::kFloat ||
+       out.sizes()!=a.sizes() || !out.is_contiguous())return {};
     return out;
 }
-
 #ifndef CT_DISABLE_C3
 #include "C3/C3BackwardCapture.h"
 void CtorchScheduler::resetRegionFusion() {
-    {
-        std::lock_guard<std::mutex> lk(region_trace_mutex_);
-        region_trace_.clear();
-        prewalk_cache_count_ = 0;
-        prewalk_cache_head_ = 0;
-        for (auto& entry:prewalk_cache_) entry.original_inputs.clear();
-    }
-    prewalk_state_ = PrewalkState::kIdle;
-    matched_region_.reset();
-    prewalk_pos_ = 0;
-    prewalk_external_inputs_.clear();
-    cached_region_ = nullptr;
-    cached_hash_ = 0;
+    ct::c3::RegionFusionRegistry::getInstance().invalidatePrefixes();
     // 清理所有已注册单算子及融合 JIT 内核，确保测试间“环境隔离”
     ct::c3::C3KernelRegistry::getInstance().uninstallAll();
     // 清除反向融合捕获器的所有中间状态，避免跨测试用例残留干扰
