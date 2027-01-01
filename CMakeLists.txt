@@ -163,32 +163,47 @@ if(APPLE AND EXISTS /opt/homebrew/include/gtest/gtest.h)
 endif()
 include(GoogleTest)
 
-# Precision experiments affect only tracked forward products, on Accelerate.
-set(CT_FP32_TRAIN_GEMM "NATIVE" CACHE STRING "FP32 training forward GEMM: NATIVE, PAIR or WIDE")
-set_property(CACHE CT_FP32_TRAIN_GEMM PROPERTY STRINGS NATIVE PAIR WIDE)
+# Only tracked FP32 forward products mapped to Accelerate. Existing cache
+# choices remain explicit. Other platforms retain their own backend.
+set(_ct_default_training NATIVE)
+if(APPLE)
+    set(_ct_default_training BALANCED)
+endif()
+set(CT_FP32_TRAIN_GEMM "${_ct_default_training}" CACHE STRING "Tracked FP32 training GEMM on Accelerate")
+set_property(CACHE CT_FP32_TRAIN_GEMM PROPERTY STRINGS NATIVE PAIR WIDE BALANCED EXACT)
 if(NOT CT_FP32_TRAIN_GEMM STREQUAL "NATIVE")
     if(NOT APPLE)
-        message(FATAL_ERROR "PAIR and WIDE require Apple Accelerate")
+        message(FATAL_ERROR "Non-native training GEMM modes require Apple Accelerate")
     endif()
     if(CT_FP32_TRAIN_GEMM STREQUAL "PAIR")
         set(_ct_training_mode 2)
+    elseif(CT_FP32_TRAIN_GEMM STREQUAL "BALANCED")
+        set(_ct_training_mode 3)
     elseif(CT_FP32_TRAIN_GEMM STREQUAL "WIDE")
         set(_ct_training_mode 64)
+    elseif(CT_FP32_TRAIN_GEMM STREQUAL "EXACT")
+        set(_ct_training_mode 65)
     else()
-        message(FATAL_ERROR "CT_FP32_TRAIN_GEMM must be NATIVE, PAIR or WIDE")
+        message(FATAL_ERROR "CT_FP32_TRAIN_GEMM must be NATIVE, PAIR, WIDE, BALANCED or EXACT")
     endif()
-    set_property(SOURCE src/kernels/CPU-SIMD/MatMul_SIMD_kernel.cpp APPEND PROPERTY
-                 COMPILE_DEFINITIONS CT_FP32_TRAIN_GEMM=${_ct_training_mode})
+    set_property(SOURCE src/kernels/CPU-SIMD/MatMul_SIMD_kernel.cpp src/kernels/CPU-SIMD/TrainingGemm.cpp
+                 APPEND PROPERTY COMPILE_DEFINITIONS CT_FP32_TRAIN_GEMM=${_ct_training_mode})
 endif()
 
-# The reduction error bounds require IEEE operations, also in fast-math builds.
+# Reduction bounds and the explicit SGD rounding contract require IEEE operations.
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    set_source_files_properties(src/kernels/CPU/StableReduce.cpp src/kernels/CPU/DeferredAdd.cpp PROPERTIES
+    set_source_files_properties(src/kernels/CPU/StableReduce.cpp src/kernels/CPU/DeferredAdd.cpp
+                                src/kernels/CPU-SIMD/TrainingGemm.cpp
+                                src/kernels/CPU-SIMD/SGD_SIMD_kernel.cpp PROPERTIES
         COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off")
+elseif(MSVC)
+    set_source_files_properties(src/kernels/CPU-SIMD/SGD_SIMD_kernel.cpp PROPERTIES
+        COMPILE_OPTIONS "/fp:strict")
 endif()
 set(CT-Core
         src/Tensor.cpp
         src/kernels/CPU/StableReduce.cpp
+        src/kernels/CPU-SIMD/TrainingGemm.cpp
         src/kernels/CPU/DeferredAdd.cpp
         src/Storage.cpp
         src/Ctools.cpp
@@ -257,6 +272,11 @@ set(CT-C3-Core
 set(CT-C3-MLIR-Core "")
 if(CT_ENABLE_MLIR)
     list(APPEND CT-C3-MLIR-Core c3/src/C3/MLIRKernelGen.cpp)
+    # Optional CTorch host binding. Standalone C3 uses the portable expression.
+    if(APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        set_property(SOURCE c3/src/C3/MLIRKernelGen.cpp src/kernels/CPU-SIMD/SIMDMath.cpp
+                     APPEND PROPERTY COMPILE_DEFINITIONS CT_C3_HOST_VECTOR_MATH=1)
+    endif()
     list(APPEND CT-C3-MLIR-Core c3/src/C3/JITCache.cpp)
     list(APPEND CT-C3-MLIR-Core c3/src/C3/MLIRToLLVMIR.cpp)  # [Dev] v0.5 DCU 接入: MLIR → LLVM IR helper
     list(APPEND CT-C3-MLIR-Core c3/src/C3/C3Dialect.cpp)
@@ -1504,6 +1524,18 @@ if(NOT CT_DISABLE_C3)
         target_link_libraries(test_session_shutdown PRIVATE CTorch)
         add_test(NAME session_shutdown COMMAND test_session_shutdown)
         set_tests_properties(session_shutdown PROPERTIES TIMEOUT 60 ENVIRONMENT "C3_JIT_CACHE_DISABLE=1")
+        foreach(_case region_admission adaptive_storage tanh_precision)
+            add_executable(test_${_case} src/tests/standalone/test_${_case}.cpp)
+            target_link_libraries(test_${_case} PRIVATE CTorch)
+            if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+                target_compile_options(test_${_case} PRIVATE -fno-fast-math -ffp-contract=off)
+            endif()
+            add_test(NAME ${_case} COMMAND test_${_case})
+        endforeach()
+        set_tests_properties(adaptive_storage PROPERTIES TIMEOUT 60 ENVIRONMENT "C3_PRECAPTURE=1;C3_STATS=1")
+        add_test(NAME tanh_portable COMMAND test_tanh_precision)
+        set_tests_properties(tanh_precision PROPERTIES TIMEOUT 70 ENVIRONMENT "C3_AUTO_POLICY=force;C3_STATS=1")
+        set_tests_properties(tanh_portable PROPERTIES TIMEOUT 70 ENVIRONMENT "C3_AUTO_POLICY=force;C3_STATS=1;C3_MLIR_NO_VECTORIZE=1")
         add_executable(test_precapture_guard src/tests/standalone/test_precapture_guard.cpp)
         target_link_libraries(test_precapture_guard PRIVATE CTorch)
         add_test(NAME precapture_guard COMMAND test_precapture_guard)
@@ -1588,6 +1620,23 @@ if(TEST_ENABLED)
         target_compile_options(test_training_gemm PRIVATE -fno-fast-math -ffp-contract=off)
     endif()
     add_test(NAME training_gemm COMMAND test_training_gemm)
+    add_executable(test_precision_contract src/tests/standalone/test_precision_contract.cpp)
+    target_link_libraries(test_precision_contract PRIVATE CTorch)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(test_precision_contract PRIVATE -fno-fast-math -ffp-contract=off)
+    endif()
+    if(APPLE AND CT_FP32_TRAIN_GEMM MATCHES "^(BALANCED|EXACT)$")
+        target_compile_definitions(test_precision_contract PRIVATE CT_CHECK_GUARDED_GEMM=1)
+    endif()
+    add_test(NAME precision_contract COMMAND test_precision_contract)
+    add_executable(test_sgd_step src/tests/standalone/test_sgd_step.cpp)
+    target_link_libraries(test_sgd_step PRIVATE CTorch)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(test_sgd_step PRIVATE -fno-fast-math -ffp-contract=off)
+    elseif(MSVC)
+        target_compile_options(test_sgd_step PRIVATE /fp:strict)
+    endif()
+    add_test(NAME sgd_step COMMAND test_sgd_step)
     add_executable(test_stable_reduce src/tests/standalone/test_stable_reduce.cpp)
     target_link_libraries(test_stable_reduce PRIVATE CTorch)
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")

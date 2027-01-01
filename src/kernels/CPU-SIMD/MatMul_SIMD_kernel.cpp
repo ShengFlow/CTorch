@@ -18,6 +18,7 @@
 #define ACCELERATE_NEW_LAPACK
 #include <Accelerate/Accelerate.h>
 #ifdef CT_FP32_TRAIN_GEMM
+#include "AutoGrad.h"
 #include "TrainingGemm.h"
 #endif
 #endif

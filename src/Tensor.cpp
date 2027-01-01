@@ -1423,7 +1423,15 @@ template <op OpType,bool OwnedScalar=false> static Tensor binaryOpImpl(const Ten
         CtorchError::throwException(ErrorPlatform::kGENERAL, ErrorType::DEVICE_COMPAT,
                                     "张量设备类型不匹配");
     }
-    if constexpr(OpType==op::Mul || OpType==op::Add) { CT_AUTO_REGION(OpType,a,&b,OwnedScalar); }
+    if constexpr(OpType==op::Mul || OpType==op::Add) {
+#if defined(CT_ENABLE_MLIR) && !defined(CT_DISABLE_C3)
+        if(ct::c3::automatic::cheapBinary(a,b)) {
+            ct::c3::automatic::Scope guard;
+            return AutoGrad::dispatch<OpType>(a,b);
+        }
+#endif
+        CT_AUTO_REGION(OpType,a,&b,OwnedScalar);
+    }
     return AutoGrad::dispatch<OpType>(a, b);
 }
 

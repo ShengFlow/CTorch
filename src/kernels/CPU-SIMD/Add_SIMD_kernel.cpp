@@ -87,6 +87,26 @@ CT_HOT Tensor Add_SIMD_kernel(const Tensor& a, const Tensor& b) {
         return result;
     }
 
+    // Broadcasting a scalar to a dense tensor needs no index vectors.
+    // Rank must not grow, even if an operand has just one element.
+    if(a.dtype()==DType::kFloat && a.numel() && b.numel()) {
+        const bool right=b.numel()==1 && a.sizes().size()>=b.sizes().size();
+        const bool left=a.numel()==1 && b.sizes().size()>=a.sizes().size();
+        if(right || left) {
+            const auto& x=right?a:b;
+            if(x.is_contiguous()) {
+                Tensor result(ShapeTag{},x.sizes(),x.dtype(),x.device(),false);
+                const float scalar=(right?b:a).data_read<float>()[0];
+                auto* src=x.data_read<float>();
+                auto* dst=result.data_write<float>();
+                const auto n=x.numel();
+                if(right)for(size_t j=0;j<n;++j)dst[j]=src[j]+scalar;
+                else for(size_t j=0;j<n;++j)dst[j]=scalar+src[j];
+                return result;
+            }
+        }
+    }
+
     // [HPC 2026-08-11] 快速路径：2D + 1D 行广播（如 [M,N] + [N]，MLP bias 的典型形态）
     // 避免通用广播路径内层循环的逐元素 stride 乘法（a_row_offset + j*a_strides[1]），
     // 让 NEON/AVX 干净向量化。a 需为默认连续（stride [N,1]）。

@@ -4,6 +4,7 @@
 #include "C3/HostReduction.h"
 #include "C3/RegionExecution.h"
 #include "RegionTiming.h"
+#include "RegionAdmission.h"
 #include <atomic>
 #include <array>
 #include <bit>
@@ -37,20 +38,16 @@ struct RootHash {
         return h;
     }
 };
-struct RootCost {
-    size_t visits=0, samples=0, bypasses=0;
-    double eager_ns=0, region_ns=0, compile_ns=0;
-    bool bypass=false;
-};
-static constexpr size_t kRootProbePeriod=64;
-static constexpr size_t kBypassProbePeriod=512;
 static thread_local std::unordered_map<RootKey,RootCost,RootHash> root_costs;
 thread_local size_t preCaptureBypassCount=0;
 static thread_local size_t preCaptureEligibleCount=0, preCaptureChainBypassCount=0;
+static thread_local size_t waitingCount=0,privateCount=0,sharedCount=0;
+static thread_local size_t floorCount=0,probeCount=0,unpairedCount=0,learnedCount=0,recoveredCount=0;
 struct PreCaptureReport {
     ~PreCaptureReport() {
-        std::fprintf(stderr,"PRECAPTURE_STAT eligible=%zu entry_bypass=%zu chain_bypass=%zu\n",
-                     preCaptureEligibleCount,preCaptureBypassCount,preCaptureChainBypassCount);
+        std::fprintf(stderr,"PRECAPTURE_STAT eligible=%zu entry_bypass=%zu chain_bypass=%zu floor=%zu probes=%zu unpaired=%zu learned=%zu recovered=%zu waiting=%zu private=%zu shared=%zu\n",
+                     preCaptureEligibleCount,preCaptureBypassCount,preCaptureChainBypassCount,
+                     floorCount,probeCount,unpairedCount,learnedCount,recoveredCount,waitingCount,privateCount,sharedCount);
     }
 };
 static bool preCaptureReportEnabled() {
@@ -60,24 +57,35 @@ static bool preCaptureReportEnabled() {
 // Hints hold value IDs only. They are consumed once and never own data.
 struct BypassHint { size_t tensor_id=0; unsigned remaining=0; };
 static thread_local std::array<BypassHint,64> bypass_hints{};
-static thread_local size_t next_hint=0;
 static void addBypassHint(const Tensor& output,unsigned remaining) {
-    if(remaining) { bypass_hints[next_hint]={output.id(),remaining}; next_hint=(next_hint+1)%bypass_hints.size(); }
+    if(remaining)bypass_hints[output.id()%bypass_hints.size()]={output.id(),remaining};
 }
 static unsigned consumeBypassHint(const Tensor& input) {
-    for(auto& hint:bypass_hints)if(hint.remaining && hint.tensor_id==input.id()) {
-        auto remaining=hint.remaining;hint.remaining=0;return remaining;
-    }
-    return 0;
+    auto& h=bypass_hints[input.id()%bypass_hints.size()];
+    if(!h.remaining || h.tensor_id!=input.id())return 0;
+    const auto remaining=h.remaining;
+    h.remaining=0;
+    return remaining;
+}
+static bool automaticPolicy() {
+    static const bool automatic=[] {
+        const char* p=std::getenv("C3_AUTO_POLICY");
+        return !p || std::string_view(p)=="auto";
+    }();
+    return automatic && !captureOnly && !pgo;
 }
 static bool preCaptureEnabled() {
-    static const bool enabled=[] { const char* p=std::getenv("C3_PRECAPTURE"); const char* policy=std::getenv("C3_AUTO_POLICY"); return p && *p=='1' && (!policy || std::string_view(policy)=="auto"); }();
-    return enabled && !captureOnly && !pgo;
+    static const bool enabled=[] {
+        const char* p=std::getenv("C3_PRECAPTURE");
+        return p && std::string_view(p)=="1";
+    }();
+    return enabled && automaticPolicy();
 }
-static RootKey rootKey(op kind,const Tensor& a,const Tensor& b) {
+static RootKey rootKey(op kind,const Tensor& a,const Tensor& b,bool ownedScalar) {
     RootKey key;size_t i=0;key.words[i++]=size_t(kind);
     key.words[i++]=a.shape().size();for(auto n:a.shape())key.words[i++]=n;
     key.words[i++]=b.shape().size();for(auto n:b.shape())key.words[i++]=n;
+    key.words[i]=ownedScalar?1:(&a==&b?2:0);
     return key;
 }
 // The capture grammar admits at most three operators on rank <= 2.
@@ -161,10 +169,32 @@ struct Slot {
     RegionTiming timing;
 };
 static bool finite(float f) {return (std::bit_cast<uint32_t>(f)&0x7f800000u)!=0x7f800000u;}
+static Tensor published(Tensor&& result);
 Tensor Plan::run(const Steps& ops,double extra_ns) const {
     using CostClock=std::chrono::steady_clock;
     const auto run_start=cost_sample?CostClock::now():CostClock::time_point{};
-    if(ops.size()<2)return eager(ops);
+    const auto markWaiting=[&](bool waiting) {
+        if(preCaptureEnabled()) {
+            auto it=root_costs.find(root);
+            if(it!=root_costs.end()) {
+                if(waiting)it->second.waiting();
+                else it->second.ready();
+            }
+        }
+    };
+    const auto replayOnly=[&] {
+        if(cost_sample && preCaptureEnabled()) {
+            auto it=root_costs.find(root);
+            if(it!=root_costs.end()) {
+                auto& c=it->second;
+                const bool before=c.bypass;
+                c.unpaired();
+                if(preCaptureReportEnabled()) {++unpairedCount;learnedCount+=!before && c.bypass;}
+            }
+        }
+        return eager(ops);
+    };
+    if(ops.size()<2)return replayOnly();
     // Region keys contain values only. No Tensor, storage or data pointer survives a call.
     struct Key {
         std::array<size_t, 20> words{};
@@ -192,9 +222,9 @@ Tensor Plan::run(const Steps& ops,double extra_ns) const {
         for(auto& t:inputs) { display+=':'; for(auto n:t.shape())display+=std::to_string(n)+"x"; }
     }
     thread_local std::unordered_map<Key,Slot,Hash> sites;
-    if(sites.size()>=128 && !sites.contains(key))return eager(ops);
+    if(sites.size()>=128 && !sites.contains(key))return replayOnly();
     auto& slot=sites[key];
-    if(slot.rejected)return eager(ops);
+    if(slot.rejected)return replayOnly();
     if(trace)fprintf(stderr,"REGION capture %s nodes=%zu\n",display.c_str(),ops.size());
     if(++slot.hits<3)return eager(ops);
     static const std::string_view policy=[] { const char* e=std::getenv("C3_AUTO_POLICY"); return e?std::string_view(e):std::string_view("auto"); }();
@@ -223,10 +253,15 @@ Tensor Plan::run(const Steps& ops,double extra_ns) const {
                 } else {
                     slot.compile_started=CostClock::now();
                     slot.pending=C3Engine::getInstance().compileAsync(g,opts);
+                    markWaiting(true);
                     return eager(ops);
                 }
             } else {
-                if(slot.pending.wait_for(std::chrono::seconds(0))!=std::future_status::ready)return eager(ops);
+                if(slot.pending.wait_for(std::chrono::seconds(0))!=std::future_status::ready) {
+                    markWaiting(true);
+                    return eager(ops);
+                }
+                markWaiting(false);
                 kernel=slot.pending.get();
                 slot.compile_ns=std::chrono::duration<double,std::nano>(CostClock::now()-slot.compile_started).count();
                 slot.pending={};
@@ -245,7 +280,10 @@ Tensor Plan::run(const Steps& ops,double extra_ns) const {
         // The first call may fault in code and initialize output pools.
         // Validate it unconditionally and start sampling afterwards.
         const bool sample=adaptive && slot.checked && slot.timing.measure(slot.hits);
-        const bool run_eager=adaptive && slot.checked && slot.timing.runEager(slot.hits);
+        // A root probe must sample both paths even if the post-capture
+        // policy would replay Eager. Otherwise capture cannot learn to stop.
+        const bool probe=cost_sample && slot.checked && adaptive && preCaptureEnabled();
+        const bool run_eager=adaptive && !probe && slot.checked && slot.timing.runEager(slot.hits);
         using Clock=std::chrono::steady_clock;
         if(run_eager) {
             const auto begin=sample?Clock::now():Clock::time_point{};
@@ -256,7 +294,8 @@ Tensor Plan::run(const Steps& ops,double extra_ns) const {
         }
         const auto begin=sample?Clock::now():Clock::time_point{};
         Scope guard;
-        auto out=executeRegion(*kernel,inputs);
+        bool owned=false;
+        auto out=executeRegion(*kernel,inputs,&owned);
         if(out.shape()!=ops.back().out || out.dtype()!=DType::kFloat ||
            out.device()!=DeviceType::kCPU || !out.is_contiguous() || !out.data_read<float>())
             throw std::runtime_error("bad output");
@@ -278,7 +317,7 @@ Tensor Plan::run(const Steps& ops,double extra_ns) const {
             }
             slot.checked=true;
         }
-        if(cost_sample && preCaptureEnabled()) {
+        if(probe) {
             const auto region_end=CostClock::now();
             const auto eager_start=CostClock::now();
             auto reference=eager(ops);
@@ -295,31 +334,31 @@ Tensor Plan::run(const Steps& ops,double extra_ns) const {
                 auto& cost=it->second;
                 // Include amortized verification cost instead of treating probes as free.
                 const double verification_ns=std::chrono::duration<double,std::nano>(CostClock::now()-region_end).count();
-                const double period=double(cost.bypass?kBypassProbePeriod:kRootProbePeriod);
+                const double period=double(cost.bypass?RootCost::bypassPeriod:RootCost::probePeriod);
                 const double region_time=extra_ns+capture_ns+std::chrono::duration<double,std::nano>(region_end-run_start).count()+verification_ns/period;
-                const double alpha=cost.samples?0.125:1.0;
-                cost.eager_ns+=(eager_time-cost.eager_ns)*alpha;
-                cost.region_ns+=(region_time-cost.region_ns)*alpha;
-                cost.compile_ns=std::max(cost.compile_ns,slot.compile_ns);
-                ++cost.samples;
-                if(cost.samples>=8) {
-                    // Past visits are a conservative estimate of future reuse.
-                    const double n=double(cost.visits);
-                    const double gain=n*(cost.eager_ns-cost.region_ns)-cost.compile_ns;
-                    if(!cost.bypass && gain < -0.15*n*cost.eager_ns)cost.bypass=true;
-                    else if(cost.bypass && gain > 0.15*n*cost.eager_ns)cost.bypass=false;
+                const bool before=cost.bypass;
+                cost.observe(eager_time,region_time);
+                if(sample)slot.timing.observe(false,eager_time);
+                if(preCaptureReportEnabled()) {
+                    ++probeCount;
+                    learnedCount+=!before && cost.bypass;
+                    recoveredCount+=before && !cost.bypass;
                 }
-                if(trace)fprintf(stderr,"PRECAPTURE sample visits=%zu samples=%zu eager_ns=%.0f region_ns=%.0f compile_ns=%.0f bypass=%d\n",cost.visits,cost.samples,cost.eager_ns,cost.region_ns,cost.compile_ns,int(cost.bypass));
+                if(trace)fprintf(stderr,"PRECAPTURE sample visits=%zu samples=%u eager_ns=%.0f region_ns=%.0f compile_ns=%.0f bypass=%d\n",cost.visits,cost.ratios.count,eager_time,region_time,slot.compile_ns,int(cost.bypass));
             }
         }
         runtime::count(runtime::region_dispatches);
         if(!pgo) runtime::count(runtime::compiled_dispatches); // PGO may internally delegate to eager.
         if(trace)fprintf(stderr,"REGION execute %s nodes=%zu\n",display.c_str(),ops.size());
+        if(owned && preCaptureEnabled() &&
+           (ops.back().kind==op::Tanh || ops.back().kind==op::ReLU) &&
+           out.numel()>=4096 && out.storage_offset()==0 && out.storage().size()==out.numel())
+            return published(std::move(out));
         return out;
     } catch(const std::exception& e) {
         slot.rejected=true;
         if(trace)fprintf(stderr,"REGION fallback %s %s\n",display.c_str(),e.what());
-        return eager(ops);
+        return replayOnly();
     }
 }
 
@@ -362,6 +401,7 @@ struct Value final : PendingStorage {
            !value.is_contiguous() || value.storage().pendingValue() ||
            value.numel()!=value.storage().size() || value.requires_grad())return {};
         auto snapshot=value.shallow();
+        if(preCaptureReportEnabled())++sharedCount;
         access=Access::SharedReadOnly;
         return snapshot;
     }
@@ -375,6 +415,19 @@ struct Value final : PendingStorage {
         return plan;
     }
 };
+// Only a fresh single-output allocation can be shared. The caller and its
+// views always go through Value::resolve. A subsequent consumer may retain
+// the private bytes, and exposing a pointer first severs future sharing.
+static Tensor published(Tensor&& result) {
+    if(preCaptureReportEnabled())++privateCount;
+    Tensor visible(PlaceholderTag{},result.sizes(),DType::kFloat,DeviceType::kCPU);
+    auto owner=std::make_shared<Value>();
+    owner->state.emplace<Tensor>(std::move(result));
+    visible.storage()=Storage(std::shared_ptr<char>(&pendingMarker,PendingOwner{std::move(owner)}),
+                              visible.numel(),DType::kFloat,DeviceType::kCPU);
+    return visible;
+}
+
 // Only a dense repeated row qualifies. All views and shallow copies share
 // the PendingOwner. The first raw access publishes a private dense copy,
 // permanently invalidating the compact binding, including on a mutable alias.
@@ -461,49 +514,65 @@ static bool eligible(const Tensor& t) {
     const auto n=t.numel();
     return n && n==t.storage().size() && !t.storage().empty();
 }
+// Bypass a fixed-cost optional<Tensor> return on the smallest operations.
+// This is a strict subset of the existing auto policy, including its
+// rank, storage, device and gradient constraints. Retain native dispatch.
+static inline void reportEligible() {
+    static thread_local PreCaptureReport report;
+    (void)report;
+    ++preCaptureEligibleCount;
+}
+static inline bool cheapBinary(const Tensor& a,const Tensor& b) {
+    if(a.requires_grad() || b.requires_grad() || !preCaptureEnabled() ||
+       !belowCaptureFloor(a.numel()) || !enabled() || !eligible(a) ||
+       (&a!=&b && !eligible(b)) || a.storage().pendingValue())return false;
+    if(a.sizes()!=b.sizes() && (b.numel()!=1 || a.sizes().size()<b.sizes().size()))return false;
+    if(preCaptureReportEnabled()) {reportEligible();++floorCount;}
+    ++preCaptureBypassCount;
+    return true;
+}
+// Only called on eligible dense CPU inputs without gradient edges. Reuse
+// the scheduler's native kernels, without recursively re-entering capture.
+static Tensor direct(op kind,const Tensor& a,const Tensor* b) {
+    Scope guard;
+    switch(kind) {
+        case op::MatMul:return AutoGrad::dispatch<op::MatMul>(a,*b);
+        case op::Add:return AutoGrad::dispatch<op::Add>(a,*b);
+        case op::Mul:return AutoGrad::dispatch<op::Mul>(a,*b);
+        case op::ReLU:return AutoGrad::dispatch<op::ReLU>(a);
+        case op::Tanh:return AutoGrad::dispatch<op::Tanh>(a);
+        case op::Sum:return a.sum(1,true);
+        default:throw std::logic_error("unsupported automatic region operation");
+    }
+}
 static std::optional<Tensor> capture(op kind,const Tensor& a,const Tensor* b=nullptr,bool ownedScalar=false) {
     if(a.requires_grad() || (b && b->requires_grad()) ||
        !enabled() || !eligible(a) || (b && b!=&a && !eligible(*b)))return {};
-    Shape shape=a.shape();
+    const auto& shape=a.sizes();
     if(b && b->shape().size()>shape.size())return {}; // Broadcast may add output axes.
     if(kind==op::MatMul) {
         if(shape.size()!=2 || b->shape().size()!=2 || shape[1]!=b->shape()[0])return {};
-        shape[1]=b->shape()[1];
+        if(shape[0]>SIZE_MAX/b->shape()[1])return {};
     } else if(b && b->shape()!=shape && b->numel()!=1 &&
               !(kind==op::Add && shape.size()==2 && b->shape()==Shape{shape[1]}))return {};
     if(preCaptureEnabled()) {
-        if(preCaptureReportEnabled()) {
-            static thread_local PreCaptureReport report;
-            (void)report;
-            ++preCaptureEligibleCount;
+        if(preCaptureReportEnabled())reportEligible();
+        const size_t extent=kind==op::MatMul ? shape[0]*b->sizes()[1] : a.numel();
+        if(belowCaptureFloor(extent,kind==op::MatMul?shape[1]:1) && !a.storage().pendingValue()) {
+            if(preCaptureReportEnabled())++floorCount;
+            ++preCaptureBypassCount;
+            return direct(kind,a,b);
         }
-        const auto remaining=consumeBypassHint(a);
-        if(remaining) {
-            Scope guard;
-            std::optional<Tensor> value;
-            switch(kind) {
-                case op::MatMul:value.emplace(a.matmul(*b));break;
-                case op::Add:value.emplace(a+*b);break;
-                case op::Mul:value.emplace(a*(*b));break;
-                case op::ReLU:value.emplace(a.relu());break;
-                case op::Tanh:value.emplace(a.tanh());break;
-                case op::Sum:value.emplace(a.sum(1,true));break;
-                default:break;
-            }
-            if(value) {if(preCaptureReportEnabled())++preCaptureChainBypassCount;addBypassHint(*value,remaining-1);return value;}
+        if(const auto remaining=consumeBypassHint(a)) {
+            auto value=direct(kind,a,b);
+            if(preCaptureReportEnabled())++preCaptureChainBypassCount;
+            addBypassHint(value,remaining-1);
+            return value;
         }
     }
-    // Short vectors cost more to snapshot than to evaluate directly.
-    if(shape.size()==1 && a.numel()<=1024 && (!b || b->numel()==1 || b->shape()==shape)) {
-        Scope guard;
-        switch(kind) {
-            case op::Add:return a+*b;
-            case op::Mul:return a*(*b);
-            case op::ReLU:return a.relu();
-            case op::Tanh:return a.tanh();
-            default:break;
-        }
-    }
+    if(automaticPolicy() && shape.size()==1 && a.numel()<=1024 && (!b || b->numel()==1 || b->shape()==shape) &&
+       (kind==op::Add || kind==op::Mul || kind==op::ReLU || kind==op::Tanh))
+        return direct(kind,a,b);
     auto old=std::dynamic_pointer_cast<Value>(a.storage().pendingValue());
     std::unique_lock<std::mutex> prefixLock;
     const auto* prefix=old && kind!=op::MatMul ? old->prefix(shape,prefixLock) : nullptr;
@@ -511,40 +580,35 @@ static std::optional<Tensor> capture(op kind,const Tensor& a,const Tensor* b=nul
     RootKey root{};bool cost_sample=false;
     if(prefix) {root=prefix->root;cost_sample=prefix->cost_sample;}
     else if(preCaptureEnabled() && b) {
-        root=rootKey(kind,a,*b);
+        root=rootKey(kind,a,*b,ownedScalar);
         auto it=root_costs.find(root);
         if(it==root_costs.end() && root_costs.size()<128)it=root_costs.emplace(root,RootCost{}).first;
         if(it!=root_costs.end()) {
             auto& cost=it->second;
-            ++cost.visits;
-            const bool probe=cost.bypass ? cost.visits%kBypassProbePeriod==0 : cost.visits%kRootProbePeriod==0;
-            if(cost.bypass && !probe) {
-                ++cost.bypasses;
+            const auto route=cost.next();
+            if(route==RootCost::Route::Eager) {
                 ++preCaptureBypassCount;
+                if(preCaptureReportEnabled() && !cost.bypass)++waitingCount;
                 if(trace && cost.bypasses%1024==1)fprintf(stderr,"PRECAPTURE bypass visits=%zu bypasses=%zu\n",cost.visits,cost.bypasses);
-                Scope guard;
-                std::optional<Tensor> value;
-                switch(kind) {
-                    case op::MatMul:value.emplace(a.matmul(*b));break;
-                    case op::Add:value.emplace(a+*b);break;
-                    case op::Mul:value.emplace(a*(*b));break;
-                    default:break;
-                }
-                if(value) {addBypassHint(*value,2);return value;}
+                auto value=direct(kind,a,b);
+                addBypassHint(value,2);
+                return value;
             }
-            cost_sample=probe;
+            cost_sample=route==RootCost::Route::Probe;
         }
     }
     const auto capture_start=cost_sample?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
+    Shape outputShape=shape;
+    if(kind==op::MatMul)outputShape[1]=b->sizes()[1];
     if(kind==op::Sum) {
         if(!prefix || shape.size()!=2 || prefix->saved.front().kind==op::MatMul)return {};
-        shape[1]=1;
+        outputShape[1]=1;
     }
     // A terminal unary step changes no inputs. The prefix owner stays
     // alive through the call, including async submission and any fallback.
     if(!b) {
         auto steps=prefix->saved;
-        steps.push_back({kind,shape});
+        steps.push_back({kind,outputShape});
         const double extra=cost_sample ? std::chrono::duration<double,std::nano>(
             std::chrono::steady_clock::now()-capture_start).count() : 0.;
         return prefix->run(steps,extra);
@@ -597,7 +661,7 @@ static std::optional<Tensor> capture(op kind,const Tensor& a,const Tensor* b=nul
             p.inputs.emplace_back(bind());
         }
         p.root=root;p.cost_sample=cost_sample;
-        p.saved.push_back({kind,shape});
+        p.saved.push_back({kind,outputShape});
         if(cost_sample)p.capture_ns+=std::chrono::duration<double,std::nano>(std::chrono::steady_clock::now()-capture_start).count();
     };
     if(terminal) {
@@ -607,7 +671,7 @@ static std::optional<Tensor> capture(op kind,const Tensor& a,const Tensor* b=nul
     }
     auto owner=std::make_shared<Value>();
     build(std::get<Plan>(owner->state));
-    Tensor result(PlaceholderTag{},shape,DType::kFloat,DeviceType::kCPU);
+    Tensor result(PlaceholderTag{},outputShape,DType::kFloat,DeviceType::kCPU);
     result.storage()=Storage(std::shared_ptr<char>(&pendingMarker,PendingOwner{std::move(owner)}),
                              result.numel(),DType::kFloat,DeviceType::kCPU);
     return result;

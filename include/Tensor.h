@@ -49,6 +49,7 @@ class Node;
 class DataCore;
 class CtorchScheduler;
 namespace ct::c3 { struct BackwardFeed; }
+namespace ct::optim::detail { struct SgdAccess; }
 
 // ======================= 存储类 (Storage) =======================
 
@@ -244,6 +245,7 @@ class Tensor {
     friend class ::DataCore;
     friend class ::CtorchScheduler;
     friend struct ct::c3::BackwardFeed;
+    friend struct ct::optim::detail::SgdAccess;
     struct SavedTag {};
     // Same storage, offset, layout and materializer as a public shallow copy.
     // The real upstream edge lives in Node, never in this saved value.

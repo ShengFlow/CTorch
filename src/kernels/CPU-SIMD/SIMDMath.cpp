@@ -1,3 +1,7 @@
+#include <exception>
+#if defined(CT_C3_HOST_VECTOR_MATH)
+#include "C3/HostTanh.h"
+#endif
 /**
  * @file SIMDMath.cpp
  * @brief 向量化超越函数库实现
@@ -536,11 +540,30 @@ template<int Mode> static inline float32x4_t tanhLanes(float32x4_t x) {
 
 float32x4_t tanh_neon_f32(float32x4_t x) { return tanhLanes<0>(x); }
 
+// Round each arithmetic step before applying the next. This prevents
+// x*scale+bias contracting to FMA in a fast-math translation unit.
+template<unsigned code,class V>
+static inline V transformInput(V x,V y,V z) {
+#ifdef __clang__
+#pragma clang fp contract(off) reassociate(off)
+#endif
+    if constexpr((code&3)==1)x=x*y;
+    if constexpr((code&3)==2)x=x+y;
+    if constexpr((code>>2)==1)x=x*z;
+    if constexpr((code>>2)==2)x=x+z;
+    return x;
+}
+
 // Classify by magnitude bits so the cut at 1 is exact and NaNs never
 // enter the polynomial-only path. Mixed blocks retain the lane selector.
-void tanhBlocks(const float* in,float* out,size_t count) {
+template<unsigned code>
+static inline void tanhBlocksImpl(const float* in,float* out,size_t count,float y,float z) {
+    auto transform=[&](float32x4_t x) {
+        return transformInput<code>(x,vdupq_n_f32(y),vdupq_n_f32(z));
+    };
     for(size_t i=0;i<count;i+=16) {
         auto x=vld1q_f32_x4(in+i);
+        for(unsigned j=0;j<4;++j)x.val[j]=transform(x.val[j]);
         auto mask=[](float32x4_t a) {
             return vcltq_u32(vshlq_n_u32(vreinterpretq_u32_f32(a),1),vdupq_n_u32(0x7f000000));
         };
@@ -550,15 +573,46 @@ void tanhBlocks(const float* in,float* out,size_t count) {
         } else if(vminvq_u32(vandq_u32(vandq_u32(m0,m1),vandq_u32(m2,m3)))) {
             for(size_t j=0;j<4;++j)x.val[j]=tanhLanes<1>(x.val[j]);
         } else {
-            // On mixed data stop speculating for this tensor. The old
-            // four-lane loop has no per-block classification overhead.
-            for (size_t k=i;k<count;k+=4)
-                vst1q_f32(out+k,tanhLanes<0>(vld1q_f32(in+k)));
+            for(size_t k=i;k<count;k+=4)
+                vst1q_f32(out+k,tanhLanes<0>(transform(vld1q_f32(in+k))));
             return;
         }
         vst1q_f32_x4(out+i,x);
     }
 }
+
+void tanhBlocks(const float* in,float* out,size_t count) {
+    tanhBlocksImpl<0>(in,out,count,0.f,0.f);
+}
+
+#if defined(CT_C3_HOST_VECTOR_MATH)
+template<unsigned code>
+static void scalarTanh(const float* x,float* out,size_t n,float y,float z) {
+    size_t i=n/16*16;
+    tanhBlocksImpl<code>(x,out,i,y,z);
+    for(;i+4<=n;i+=4) {
+        auto u=transformInput<code>(vld1q_f32(x+i),vdupq_n_f32(y),vdupq_n_f32(z));
+        vst1q_f32(out+i,tanhLanes<0>(u));
+    }
+    for(;i<n;++i) {
+        const float u=transformInput<code>(x[i],y,z);
+        out[i]=u>20.f?1.f:(u< -20.f?-1.f:std::tanh(u));
+    }
+}
+
+extern "C" void ct_c3_scalar_tanh_f32_v1(const float* x,const float* y,const float* z,
+                                        float* out,std::uint64_t n,std::uint64_t code) {
+    switch(code) {
+        case 1:return scalarTanh<1>(x,out,n,*y,0.f);
+        case 2:return scalarTanh<2>(x,out,n,*y,0.f);
+        case 5:return scalarTanh<5>(x,out,n,*y,*z);
+        case 6:return scalarTanh<6>(x,out,n,*y,*z);
+        case 9:return scalarTanh<9>(x,out,n,*y,*z);
+        case 10:return scalarTanh<10>(x,out,n,*y,*z);
+        default:std::terminate();
+    }
+}
+#endif
 
 float32x4_t sigmoid_neon_f32(float32x4_t x) {
     // 关键修复：原 1 - sigmoid(|x|) 公式在 x<0 且 |x| 较大时

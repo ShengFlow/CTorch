@@ -245,8 +245,108 @@ template<class T> T divideGradient(T g, size_t length) {
 }
 } // namespace
 
+float exactDotF32(const float* a,size_t stepA,const float* b,size_t stepB,size_t n) {
+    // Each finite product is a signed integer multiple of 2^-298. At
+    // most 2 * 277 bits per product and 64 carry bits fit into 10 limbs.
+    static_assert(sizeof(size_t)<=8);
+    constexpr std::uint32_t sign=1u<<31, inf=0x7f800000u, hidden=1u<<23;
+    Magnitude<10> pos,neg;
+    unsigned infinities=0;
+    for(size_t i=0;i<n;++i) {
+        const auto u=std::bit_cast<std::uint32_t>(a[i*stepA]);
+        const auto v=std::bit_cast<std::uint32_t>(b[i*stepB]);
+        const auto x=u&~sign,y=v&~sign;
+        const bool negative=((u^v)&sign)!=0;
+        if(x>=inf || y>=inf) {
+            if(x>inf || y>inf || !x || !y) return std::numeric_limits<float>::quiet_NaN();
+            infinities |= negative?2:1;
+        } else if(x && y) {
+            const unsigned ex=x>>23,ey=y>>23;
+            const Word mx=(x&(hidden-1))|(ex?hidden:0);
+            const Word my=(y&(hidden-1))|(ey?hidden:0);
+            (negative?neg:pos).add(mx*my,(ex?ex-1:0)+(ey?ey-1:0));
+        }
+    }
+    if(infinities==3) return std::numeric_limits<float>::quiet_NaN();
+    if(infinities) return std::bit_cast<float>(inf|(infinities==2?sign:0));
+    const bool negative=pos.less(neg);
+    auto& mag=negative?neg:pos;
+    mag.subtract(negative?pos:neg);
+    const auto signBit=negative?sign:0u;
+    unsigned top=0;
+    for(size_t i=10;i--;) if(mag.word[i]){
+        top=unsigned(i*64)+63-std::countl_zero(mag.word[i]);
+        break;
+    }
+    if(top>425) return std::bit_cast<float>(inf|signBit);
+    const unsigned shift=top>172?top-23:149;
+    const auto sig=static_cast<std::uint32_t>(mag.extract(shift));
+    const bool up=(mag.extract(shift-1)&1) && ((sig&1) || mag.anyBelow(shift-1));
+    const std::uint32_t bits=((shift-149)<<23)+sig+up;
+    return std::bit_cast<float>(signBit|bits);
+}
+
 float meanGradient(float g,size_t length) { return divideGradient(g,length); }
 double meanGradient(double g,size_t length) { return divideGradient(g,length); }
+
+#if defined(__aarch64__)
+namespace {
+// A 32-column tile fits in registers. The same routine is used to resume
+// a panel without changing the order or precision of any addition.
+template<unsigned tile,bool resume>
+inline void columnTile(const float* p,size_t length,size_t inner,
+                       double* sums,std::uint32_t* high,std::uint32_t& low) {
+    float64x2_t v[tile/2]{};
+    uint32x4_t mx[tile/4]{};
+    uint32x4_t minima[2]{vdupq_n_u32(low),vdupq_n_u32(low)};
+    if constexpr(resume) {
+        for(unsigned r=0;r<tile/4;++r) {
+            v[2*r]=vld1q_f64(sums+4*r);v[2*r+1]=vld1q_f64(sums+4*r+2);
+            mx[r]=vld1q_u32(high+4*r);
+        }
+    }
+    for(size_t j=0;j<length;++j) {
+        auto* line=p+j*inner;
+        for(unsigned r=0;r<tile/4;++r) {
+            const auto x=vld1q_f32(line+4*r);
+            auto bits=vshlq_n_u32(vreinterpretq_u32_f32(x),1);
+            mx[r]=vmaxq_u32(mx[r],bits);
+            minima[r%2]=vminq_u32(minima[r%2],bits);
+            v[2*r]=vaddq_f64(v[2*r],vcvt_f64_f32(vget_low_f32(x)));
+            v[2*r+1]=vaddq_f64(v[2*r+1],vcvt_high_f64_f32(x));
+        }
+    }
+    low=vminvq_u32(vminq_u32(minima[0],minima[1]));
+    for(unsigned r=0;r<tile/4;++r) {
+        vst1q_f64(sums+4*r,v[2*r]);vst1q_f64(sums+4*r+2,v[2*r+1]);
+        vst1q_u32(high+4*r,mx[r]);
+    }
+}
+
+// Restrict cache blocking and its larger stack frame to wide matrices.
+// Leave any partial group to the regular tail path.
+[[gnu::noinline]] size_t blockedColumns(const float* p,size_t length,size_t inner,float* out,bool mean) {
+    constexpr size_t width=1024,rows=64,tile=32;
+    const size_t end=inner/tile*tile;
+    for(size_t col=0;col<end;col+=width) {
+        const size_t n=std::min(width,end-col);
+        alignas(64) double sum[width];
+        alignas(64) std::uint32_t hi[width],lo[width/tile];
+        std::fill_n(sum,n,0.);
+        std::fill_n(hi,n,0u);
+        std::fill_n(lo,n/tile,UINT32_MAX);
+        for(size_t j=0;j<length;j+=rows) {
+            const auto count=std::min(rows,length-j);
+            for(size_t k=0;k<n;k+=tile)
+                columnTile<tile,true>(p+j*inner+col+k,count,inner,sum+k,hi+k,lo[k/tile]);
+        }
+        for(size_t k=0;k<n;++k)
+            out[col+k]=finish(p+col+k,length,inner,mean,sum[k],hi[k],lo[k/tile]);
+    }
+    return end;
+}
+} // namespace
+#endif
 
 void reduce(const float* input,size_t outer,size_t length,size_t inner,float* output,bool mean) {
     if (inner==1) {
@@ -259,29 +359,15 @@ void reduce(const float* input,size_t outer,size_t length,size_t inner,float* ou
     for (size_t i=0;i<outer;++i) {
         auto* p=input+i*length*inner;
         size_t k=0;
+#if defined(__aarch64__)
+        if(length>=512 && inner>=512 && length*inner>=4*1024*1024)
+            k=blockedColumns(p,length,inner,output+i*inner,mean);
+#endif
         for (;k+tile<=inner;k+=tile) {
             double sums[tile]{};
             std::uint32_t bounds[tile]{},low=UINT32_MAX;
 #if defined(__aarch64__)
-            float64x2_t v[tile/2]{};
-            uint32x4_t mx[tile/4]{};
-            uint32x4_t minima[2]{vdupq_n_u32(UINT32_MAX),vdupq_n_u32(UINT32_MAX)};
-            for (size_t j=0;j<length;++j) {
-                auto* line=p+j*inner+k;
-                for (unsigned r=0;r<tile/4;++r) {
-                    float32x4_t x=vld1q_f32(line+4*r);
-                    auto bits=vshlq_n_u32(vreinterpretq_u32_f32(x),1);
-                    mx[r]=vmaxq_u32(mx[r],bits);
-                    minima[r%2]=vminq_u32(minima[r%2],bits);
-                    v[2*r]=vaddq_f64(v[2*r],vcvt_f64_f32(vget_low_f32(x)));
-                    v[2*r+1]=vaddq_f64(v[2*r+1],vcvt_high_f64_f32(x));
-                }
-            }
-            low=vminvq_u32(vminq_u32(minima[0],minima[1]));
-            for (unsigned r=0;r<tile/4;++r) {
-                vst1q_f64(sums+4*r,v[2*r]);vst1q_f64(sums+4*r+2,v[2*r+1]);
-                vst1q_u32(bounds+4*r,mx[r]);
-            }
+            columnTile<tile,false>(p+k,length,inner,sums,bounds,low);
 #else
             for (size_t j=0;j<length;++j) {
                 auto* x=p+j*inner+k;
@@ -296,6 +382,16 @@ void reduce(const float* input,size_t outer,size_t length,size_t inner,float* ou
             for (size_t c=0;c<tile;++c)
                 output[i*inner+k+c]=finish(p+k+c,length,inner,mean,sums[c],bounds[c],low);
         }
+        if(k==inner)continue;
+#if defined(__aarch64__)
+        for(;k+8<=inner;k+=8) {
+            double sums[8];
+            std::uint32_t bounds[8],low=UINT32_MAX;
+            columnTile<8,false>(p+k,length,inner,sums,bounds,low);
+            for(size_t c=0;c<8;++c)
+                output[i*inner+k+c]=finish(p+k+c,length,inner,mean,sums[c],bounds[c],low);
+        }
+#endif
         if (k==inner) continue;
         double sums[tile]{};
         std::uint32_t bounds[tile]{},low=UINT32_MAX;
