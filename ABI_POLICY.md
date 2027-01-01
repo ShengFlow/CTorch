@@ -63,6 +63,13 @@ CTorch 当前处于快速演进期（v0.x）。**本项目不保证任何 ABI（
 | 2026-07 | Storage 分配器从 Arena 替换为 DeviceAllocator | `include/Storage.h` | 是 |
 | 2026-07 | `op` 枚举新增 `GELU`，`op::kCount` 从 27 增至 28 | `include/Ctools.h`, `include/CtorchScheduler.h` | 是 |
 | 2026-07 | Tensor 拷贝构造 `_grad` 语义从共享恢复为深拷贝 | `include/Tensor.h` | 是 |
+| 2027-01 | Tensor ABI v3。形状和步长分别内联 4 维，改变 Tensor、AutogradMeta 和反向节点的数据布局及所有权 | `include/Tensor.h`、`include/TensorLayout.h`、`include/AutogradMeta.h`、`include/AutoGrad/Node.h` | 是 |
+
+### 4.1 从旧版迁移到 Tensor ABI v3
+
+- 用同一套头文件重新构建 CTorch、C3、插件和下游可执行文件。每个目标平台使用独立的干净构建目录，旧对象、静态库和旧版 JIT 缓存均不得混用。确认 `CTORCH_ABI_VERSION` 和已链接库返回的 `ctorch_tensor_abi_version()` 都为 3。
+- `Tensor` 和 `AutogradMeta` 使用内联命名空间 `ct_abi_v3`。依赖旧类前置声明的代码应改为包含新头文件。避免把固定的对象字节数写入序列化格式。
+- `sizes()`、`shape()` 和 `strides()` 使用拥有存储的 `ctorch::TensorAxis`。需要跨作用域保存时按值复制。只读借用可用 `shape_view()` 或 `stride_view()`，它们只能从左值获取。源张量被销毁、移动、赋值或改变布局后，应重新获取视图。
 
 ## 5. 未来何时引入 ABI 稳定
 

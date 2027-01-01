@@ -136,7 +136,7 @@ public:
             if (allocator) {
                 char* ptr = static_cast<char*>(allocator->allocate(bytes, device));
                 if (ptr) {
-                    _data = std::shared_ptr<char>(ptr, Deleter{allocator, device});
+                    _data = std::shared_ptr<char>(ptr, Deleter{std::move(allocator), device});
                 }
             }
             if (!_data) {

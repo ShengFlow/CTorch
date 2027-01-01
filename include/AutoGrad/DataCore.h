@@ -35,13 +35,15 @@ class DataCore {
         Arena &arena = Arena::getInstance();
         std::vector<std::shared_ptr<Node>> upStreamNodes;
 
-        if (input.getRelatedNode() == nullptr) {
+        auto edge = input.getRelatedNode();
+        if (!edge) {
             input.setRelatedNode(arena.invoke<GradAccumulator>(input.getWeakPtr()));
+            edge = input.getRelatedNode();
         }
-        upStreamNodes.push_back(input.getRelatedNode());
+        upStreamNodes.push_back(std::move(edge));
 
         std::vector<Tensor> inputs;
-        inputs.emplace_back(input);
+        inputs.emplace_back(Tensor::saveForBackward(input));
 
         const auto node = arena.invoke<T>(std::move(upStreamNodes), std::move(inputs), result);
         if (auto owner = result.lock()) {
@@ -76,19 +78,23 @@ class DataCore {
             upStreamNodes.reserve(2);
 
             if (a.requires_grad()) {
-                if (a.getRelatedNode() == nullptr) {
+                auto edge = a.getRelatedNode();
+                if (!edge) {
                     a.setRelatedNode(arena.invoke<GradAccumulator>(a.getWeakPtr()));
+                    edge = a.getRelatedNode();
                 }
-                upStreamNodes.push_back(a.getRelatedNode());
+                upStreamNodes.push_back(std::move(edge));
             } else {
                 upStreamNodes.push_back(nullptr);
             }
 
             if (b.requires_grad()) {
-                if (b.getRelatedNode() == nullptr) {
+                auto edge = b.getRelatedNode();
+                if (!edge) {
                     b.setRelatedNode(arena.invoke<GradAccumulator>(b.getWeakPtr()));
+                    edge = b.getRelatedNode();
                 }
-                upStreamNodes.push_back(b.getRelatedNode());
+                upStreamNodes.push_back(std::move(edge));
             } else {
                 upStreamNodes.push_back(nullptr);
             }
@@ -96,8 +102,8 @@ class DataCore {
             // An initializer_list copies both tensors twice, including their leaf state.
             std::vector<Tensor> inputs;
             inputs.reserve(2);
-            inputs.emplace_back(a);
-            inputs.emplace_back(b);
+            inputs.emplace_back(Tensor::saveForBackward(a));
+            inputs.emplace_back(Tensor::saveForBackward(b));
 
             const auto node = arena.invoke<T>(std::move(upStreamNodes), std::move(inputs), result);
             if (auto owner = result.lock()) {

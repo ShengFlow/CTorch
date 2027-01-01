@@ -38,7 +38,8 @@ std::vector<GradPack> MeanNode::backward(const std::vector<Tensor>& downStreamGr
     float g = gdata[0] / static_cast<float>(input.numel());  // dL/dc / n
 
     // 全 reduce 反向: 把 g/n 广播(填满)到输入形状, NEON 4-wide 填充
-    Tensor grad_input(ShapeTag{}, input.sizes(), input.dtype(), input.device());
+    Tensor grad_input(ShapeTag{}, input.sizes(), input.dtype(), input.device(),
+                      input.device() != DeviceType::kCPU || input.dtype() != DType::kFloat);
     fill_f32(grad_input.data_write<float>(), input.numel(), g);
 
     ret.push_back(GradPack::single(_upStreamNodes[0], std::move(grad_input), 0));

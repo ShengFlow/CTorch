@@ -85,7 +85,7 @@
  */
 #define COLOR_ALERT     "37;1m"
 
-class Tensor;
+inline namespace ct_abi_v3 { class Tensor; }
 /**
  * @enum ErrorLevel
  * @brief 错误级别枚举，用于表示不同严重程度的错误

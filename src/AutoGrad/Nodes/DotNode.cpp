@@ -1,3 +1,4 @@
+#include "../GradientDemand.h"
 /**
  * @file DotNode.cpp
  * @brief 点积节点实现 (dot 反向断链修复, §4.97 待办 ⑥)
@@ -44,18 +45,15 @@ std::vector<GradPack> DotNode::backward(const std::vector<Tensor>& downStreamGra
     const float g = grad.item<float>();
     const size_t n = x.numel();
 
-    Tensor grad_x(ShapeTag{}, x.shape(), x.dtype(), x.device(), false);
-    Tensor grad_w(ShapeTag{}, w.shape(), w.dtype(), w.device(), false);
-    const float* xp = x.data_read<float>();
-    const float* wp = w.data_read<float>();
-    float* gxp = grad_x.data_write<float>();
-    float* gwp = grad_w.data_write<float>();
-    for (size_t i = 0; i < n; ++i) {
-        gxp[i] = g * wp[i];
-        gwp[i] = g * xp[i];
-    }
-
-    ret.push_back(GradPack{_upStreamNodes[0], {grad_x}, 0});
-    ret.push_back(GradPack{_upStreamNodes[1], {grad_w}, 1});
+    auto emit = [&](size_t index, const Tensor& input, const Tensor& other) {
+        if (!ct::autograd::detail::needs(*this, index)) return;
+        Tensor value(ShapeTag{}, input.shape(), input.dtype(), input.device(), false);
+        const float* src = other.data_read<float>();
+        float* dst = value.data_write<float>();
+        for (size_t i = 0; i < n; ++i) dst[i] = g * src[i];
+        ret.push_back(GradPack::single(_upStreamNodes[index], std::move(value), static_cast<int>(index)));
+    };
+    emit(0, x, w);
+    emit(1, w, x);
     return ret;
 }

@@ -1,3 +1,4 @@
+#include "../GradientDemand.h"
 /**
  * @file MSENode.cpp
  * @author 苏璃珞
@@ -44,6 +45,7 @@ std::vector<GradPack> MSENode::backward(const std::vector<Tensor>& downStreamGra
     Tensor base_grad = diff * grad;
 
     for (size_t i = 0; i < _inputs.size(); ++i) {
+        if (!ct::autograd::detail::needs(*this, i)) continue;
         const Tensor& input = _inputs[i];
         Tensor grad_input = (i == 0) ? base_grad : -base_grad;
 

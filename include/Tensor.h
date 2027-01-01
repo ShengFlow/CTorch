@@ -8,6 +8,10 @@
  */
 #ifndef TENSOR_H
 #define TENSOR_H
+#include "TensorLayout.h"
+#include <type_traits>
+#define CTORCH_ABI_VERSION 3
+extern "C" unsigned ctorch_tensor_abi_version() noexcept;
 
 // includes
 #include <algorithm>
@@ -40,8 +44,9 @@ extern "C" void MPS_markBufferModified(void* ptr, size_t bytes);
 #include "Ctools.h"
 
 // ======================= 前向声明 =======================
-class Tensor;
+inline namespace ct_abi_v3 { class Tensor; }
 class Node;
+class DataCore;
 
 // ======================= 存储类 (Storage) =======================
 
@@ -80,6 +85,7 @@ Tensor matMul(const Tensor &a, const Tensor &b);
  * @brief 张量类，用于表示和操作多维数组
  * @details 张量是自动微分系统的核心数据结构，支持各种数学运算和自动微分
  */
+inline namespace ct_abi_v3 {
 class Tensor {
   private:
     /**
@@ -103,7 +109,7 @@ class Tensor {
      * @var _strides
      * @brief 每个维度的步幅
      */
-    std::vector<size_t> _strides;
+    ctorch::TensorAxis _strides;
 
     /**
      * @var _storage_offset
@@ -229,10 +235,23 @@ class Tensor {
      * @var _shape
      * @brief 张量的维度大小
      */
-    std::vector<size_t> _shape;
+    ctorch::TensorAxis _shape;
     //
 
   private:
+    friend class ::DataCore;
+    struct SavedTag {};
+    // Same storage, offset, layout and materializer as a public shallow copy.
+    // The real upstream edge lives in Node, never in this saved value.
+    Tensor(SavedTag, const Tensor& src)
+        : tensor_id_(global_tensor_id++), _strides(src._strides),
+          _storage_offset(src._storage_offset), _device(src._device), _dtype(src._dtype),
+          _storage(src._storage), _lazy(src._lazy), _shape(src._shape) {
+        _autograd_meta._requires_grad = src.requires_grad();
+        _autograd_meta._deferred_leaf = src.requires_grad();
+    }
+    static Tensor saveForBackward(const Tensor& value) { return Tensor(SavedTag{}, value); }
+
     // A non-owning anchor is needed only for a weak observer or a leaf accumulator.
     // Concurrent readers may request the first anchor on the same immutable Tensor.
     std::shared_ptr<Tensor> autogradSelf() const {
@@ -365,6 +384,17 @@ class Tensor {
             zero();
     }
 
+    // Preserve brace-list overload resolution while avoiding vector materialization.
+    template<class Axis> requires std::is_same_v<Axis, ctorch::TensorAxis>
+    Tensor(ShapeTag, const Axis& dims, DType dtype = DType::kFloat,
+           DeviceType device = DeviceType::kCPU, bool zero_init = true)
+        : tensor_id_(global_tensor_id++), _storage_offset(0), _device(device),
+          _dtype(dtype), _shape(dims) {
+        computeStrides();
+        _storage = Storage(numel(), _dtype, _device);
+        if (zero_init) zero();
+    }
+
     /// @brief 占位符构造函数：创建形状正确但无数据存储的占位张量
     /// @param tag 占位符标签
     /// @param shape 张量形状
@@ -442,7 +472,7 @@ class Tensor {
             _storage          = other._storage;
             _lazy             = other._lazy;
             _autograd_meta._requires_grad    = other._autograd_meta._requires_grad;
-            _autograd_meta._node.reset();
+            detach_autograd();
             _autograd_meta._grad = nullptr;  // 现代语义：copy/assign 不深拷 grad（独立张量各自按需累积）
             _autograd_meta._self.reset();
             if (_autograd_meta._requires_grad) {
@@ -465,6 +495,7 @@ class Tensor {
           _lazy(std::move(other._lazy)),
           _shape(std::move(other._shape)) {
         resetAutogradSelf();
+        other._autograd_meta._deferred_leaf = false;
         other.tensor_id_ = 0;
         other._shape.clear();
         other._strides.clear();
@@ -489,6 +520,7 @@ class Tensor {
             _lazy             = std::move(other._lazy);
             _autograd_meta    = std::move(other._autograd_meta);
             resetAutogradSelf();
+            other._autograd_meta._deferred_leaf = false;
             other.tensor_id_ = 0;
             other._shape.clear();
             other._strides.clear();
@@ -532,7 +564,13 @@ class Tensor {
      * @brief 获取张量的形状
      * @return 张量的形状向量
      */
-    [[nodiscard]] const std::vector<size_t> &shape() const;
+    // Borrow only until mutation or destruction. Use auto dims = t.shape() for ownership.
+    [[nodiscard]] ctorch::ShapeView shape_view() const & noexcept { return {_shape.data(),_shape.size()}; }
+    ctorch::ShapeView shape_view() const && = delete;
+    [[nodiscard]] ctorch::ShapeView stride_view() const & noexcept { return {_strides.data(),_strides.size()}; }
+    ctorch::ShapeView stride_view() const && = delete;
+    [[nodiscard]] const ctorch::TensorAxis& shape() const & noexcept { return _shape; }
+    [[nodiscard]] ctorch::TensorAxis shape() const && { return _shape; }
 
     /**
      * @brief 获取张量的大小（元素总数量）
@@ -544,7 +582,8 @@ class Tensor {
      * @brief 获取张量的步幅
      * @return 张量的步幅向量
      */
-    [[nodiscard]] const std::vector<size_t> &strides() const noexcept { return _strides; }
+    [[nodiscard]] const ctorch::TensorAxis& strides() const & noexcept { return _strides; }
+    [[nodiscard]] ctorch::TensorAxis strides() const && { return _strides; }
 
     /**
      * @brief 获取张量的数据类型
@@ -641,7 +680,8 @@ class Tensor {
      * @brief 获取张量的维度大小
      * @return 张量的维度大小向量
      */
-    [[nodiscard]] const std::vector<size_t> &sizes() const noexcept { return _shape; }
+    [[nodiscard]] const ctorch::TensorAxis& sizes() const & noexcept { return _shape; }
+    [[nodiscard]] ctorch::TensorAxis sizes() const && { return _shape; }
 
     /**
      * @brief 获取张量指定维度的大小
@@ -1620,9 +1660,11 @@ class Tensor {
     }
 
     void detach_autograd() {
+        _autograd_meta._deferred_leaf = false;
         _autograd_meta._node.reset();
     }
 };
+} // ct_abi_v3
 
 // ======================= 标量操作符重载（右操作数） =======================
 

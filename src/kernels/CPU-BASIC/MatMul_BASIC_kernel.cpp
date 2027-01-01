@@ -36,9 +36,9 @@ CT_HOT Tensor MatMul_BASIC_kernel(const Tensor& a, const Tensor& b) {
     
     Tensor result(ShapeTag{}, {m, n}, a.dtype(), a.device(), false);
     // 考虑步长的矩阵乘法实现
-    const std::vector<size_t>& a_strides = a.strides();
-    const std::vector<size_t>& b_strides = b.strides();
-    const std::vector<size_t>& result_strides = result.strides();
+    const auto& a_strides = a.strides();
+    const auto& b_strides = b.strides();
+    const auto& result_strides = result.strides();
     
     for (size_t i = 0; i < m; ++i) {
         for (size_t j = 0; j < n; ++j) {

@@ -1,3 +1,4 @@
+#include "../GradientDemand.h"
 /**
 *@file SubNode.cpp
  *@author Beapoe
@@ -34,6 +35,7 @@ std::vector<GradPack> SubNode::backward(const std::vector<Tensor>& downStreamGra
     // 所以 grad_a = grad，grad_b = -grad。
     // 处理广播：下游梯度 shape 可能大于输入 shape，需要按广播规则求和。
     for (size_t i = 0; i < _inputs.size(); ++i) {
+        if (!ct::autograd::detail::needs(*this, i)) continue;
         const Tensor& input = _inputs[i];
         Tensor grad_input = (i == 0) ? grad : -grad;
 

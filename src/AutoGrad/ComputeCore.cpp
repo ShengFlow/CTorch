@@ -1,3 +1,4 @@
+#include "GradientDemand.h"
 /**
  *@file ComputeCore.cpp
  *@author Beapoe
@@ -388,6 +389,7 @@ void ComputeCore::backward(std::shared_ptr<Node> root, bool retainGraph) {
                     if (shape_ok) {
                         result.reserve(c3_result_box->size());
                         for (size_t i = 0; i < c3_result_box->size(); ++i) {
+                            if (!upstream[i]) continue;
                             result.push_back(GradPack{
                                 upstream[i], {(*c3_result_box)[i]}, static_cast<int>(i)});
                         }
@@ -413,7 +415,7 @@ void ComputeCore::backward(std::shared_ptr<Node> root, bool retainGraph) {
               // [BW-NBWD 2026-08-27] env C3_BW_SEG=1：按 node 类型分桶 eager backward 耗时
               if (BwSeg::on()) {
                   auto tm0 = std::chrono::steady_clock::now();
-                  result = node->backward(grads);
+                  result = ct::autograd::detail::engineBackward(*node, grads);
                   uint64_t d = (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(
                       std::chrono::steady_clock::now() - tm0).count();
                   static thread_local std::unordered_map<std::string,uint64_t> nm, nc;
@@ -428,7 +430,7 @@ void ComputeCore::backward(std::shared_ptr<Node> root, bool retainGraph) {
                       fprintf(stderr, "\n");
                   }
               } else {
-                  result = node->backward(grads);
+                  result = ct::autograd::detail::engineBackward(*node, grads);
               }
             }
         }

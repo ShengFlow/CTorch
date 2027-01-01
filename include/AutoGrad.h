@@ -9,7 +9,7 @@
 #define CTORCH_AUTOGRAD_H
 
 // 前向声明
-class Tensor;
+inline namespace ct_abi_v3 { class Tensor; }
 class Node;
 
 // 包含必要的头文件

@@ -1,3 +1,4 @@
+#include "../GradientDemand.h"
 /**
 *@file MulNode.h
  *@author Beapoe
@@ -37,6 +38,7 @@ std::vector<GradPack> MulNode::backward(const std::vector<Tensor>& downStreamGra
     const Tensor& grad = downStreamGrads[0];
     
     for (size_t i = 0; i < _inputs.size(); ++i) {
+        if (!ct::autograd::detail::needs(*this, i)) continue;
         const Tensor& input = _inputs[i];
         const Tensor& other_input = _inputs[1 - i];
         Tensor grad_input = grad * other_input;

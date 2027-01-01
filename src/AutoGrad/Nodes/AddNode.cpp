@@ -1,3 +1,4 @@
+#include "../GradientDemand.h"
 /**
 *@file AddNode.cpp
  *@author Beapoe
@@ -33,6 +34,7 @@ std::vector<GradPack> AddNode::backward(const std::vector<Tensor>& downStreamGra
     const Tensor& grad = downStreamGrads[0];
     
     for (size_t i = 0; i < _inputs.size(); ++i) {
+        if (!ct::autograd::detail::needs(*this, i)) continue;
         const Tensor& input = _inputs[i];
         Tensor grad_input = grad;
 

@@ -1,3 +1,4 @@
+#include "../GradientDemand.h"
 /**
 *@file MatMulNode.cpp
  *@author Beapoe
@@ -59,16 +60,13 @@ std::vector<GradPack> MatMulNode::backward(const std::vector<Tensor>& downStream
     }
 
     const auto& grad = incoming.dim() == 0 && !getResultShape().empty() ? expanded : incoming;
-    // 计算第一个输入的梯度：grad * B^T
-    Tensor grad_A = grad.matmul(B.transpose(0, 1));
-
-    // 计算第二个输入的梯度：A^T * grad
-    Tensor grad_B = A.transpose(0, 1).matmul(grad);
-
-    // 添加到返回值
-    ret.push_back(GradPack::single(_upStreamNodes[0], std::move(grad_A), 0));
-
-    ret.push_back(GradPack::single(_upStreamNodes[1], std::move(grad_B), 1));
-
+    if (ct::autograd::detail::needs(*this, 0)) {
+        Tensor value = grad.matmul(B.transpose(0, 1));
+        ret.push_back(GradPack::single(_upStreamNodes[0], std::move(value), 0));
+    }
+    if (ct::autograd::detail::needs(*this, 1)) {
+        Tensor value = A.transpose(0, 1).matmul(grad);
+        ret.push_back(GradPack::single(_upStreamNodes[1], std::move(value), 1));
+    }
     return ret;
 }

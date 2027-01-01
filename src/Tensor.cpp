@@ -98,11 +98,8 @@ void Tensor::requires_grad(bool key) {
     }
 }
 
-/**
- * @brief 获取张量的形状
- * @return 张量的形状向量
- */
-const std::vector<size_t> &Tensor::shape() const { return _shape; }
+// Host ABI handshake for separately built clients.
+extern "C" unsigned ctorch_tensor_abi_version() noexcept { return CTORCH_ABI_VERSION; }
 
 /**
  * @brief 获取张量的大小（元素总数量）
@@ -110,13 +107,17 @@ const std::vector<size_t> &Tensor::shape() const { return _shape; }
  * @details 标量张量的元素数量为1
  */
 size_t Tensor::numel() const {
-    if (_shape.empty()) {
-        return 1; // 标量张量的元素数量为1
-    }
-    size_t prod = 1;
-    for (size_t dim : _shape) {
-        prod = checked_mul(prod, dim,
-                           "Tensor numel overflow: shape product exceeds addressable memory");
+    const size_t rank = _shape.size();
+    if (rank == 0) return 1;
+    constexpr auto overflow = "Tensor numel overflow: shape product exceeds addressable memory";
+    // Multiplying the first extent by one cannot overflow. Keep the remaining
+    // checked operations in order, including for zero-sized dimensions.
+    if (rank == 1) return _shape[0];
+    if (rank == 2) return checked_mul(_shape[0], _shape[1], overflow);
+    const size_t* dims = _shape.data();
+    size_t prod = dims[0];
+    for (size_t i = 1; i < rank; ++i) {
+        prod = checked_mul(prod, dims[i], overflow);
     }
     return prod;
 }
@@ -297,7 +298,7 @@ Tensor Tensor::operator[](size_t index) const {
         std::vector<std::shared_ptr<Node>> upStream;
         upStream.push_back(getRelatedNode());
         std::vector<Tensor> inputs;
-        inputs.push_back(*this);
+        inputs.push_back(saveForBackward(*this));
         const auto node = arena.invoke<SliceNode>(0, index, 1, std::move(upStream),
                                                   std::move(inputs), result_weak);
         if (node != nullptr && result_ptr) {
@@ -337,9 +338,11 @@ void Tensor::connectLayout(Tensor& result) const {
     auto& arena = Arena::getInstance();
     if (!getRelatedNode()) setRelatedNode(arena.invoke<GradAccumulator>(getWeakPtr()));
     auto owner = std::make_shared<Tensor>(result);
+    std::vector<Tensor> saved;
+    saved.push_back(saveForBackward(*this));
     auto node = arena.invoke<LayoutNode>(
         std::vector<std::shared_ptr<Node>>{getRelatedNode()},
-        std::vector<Tensor>{*this}, std::weak_ptr<Tensor>(owner));
+        std::move(saved), std::weak_ptr<Tensor>(owner));
     getRelatedNode()->increase();
     node->setResultOwner(std::move(owner));
     result._autograd_meta._requires_grad = true;
@@ -437,7 +440,7 @@ Tensor Tensor::transposeNoGrad(int dim0, int dim1) const {
                                     "转置维度索引超出范围");
     }
 
-    Tensor result(*this);
+    Tensor result(SavedTag{}, *this);
     std::swap(result._shape[dim0], result._shape[dim1]);
     std::swap(result._strides[dim0], result._strides[dim1]);
     return result;
@@ -477,7 +480,7 @@ Tensor Tensor::transpose(int dim0, int dim1) const {
         std::vector<std::shared_ptr<Node>> upStream;
         upStream.push_back(getRelatedNode());
         std::vector<Tensor> inputs;
-        inputs.push_back(*this);
+        inputs.push_back(saveForBackward(*this));
 
         const auto node = arena.invoke<TransposeNode>(dim0, dim1, std::move(upStream),
                                                       std::move(inputs), result_weak);
@@ -585,7 +588,7 @@ Tensor Tensor::reshapeNoGrad(const std::vector<size_t> &new_shape) const {
             "reshape: 输入非连续（步长与紧凑布局不符）。请先调用 contiguous() 再重塑。");
     }
 
-    Tensor result(*this);
+    Tensor result(SavedTag{}, *this);
     result._shape = new_shape;
     result.computeStrides();
     return result;
@@ -624,7 +627,7 @@ Tensor Tensor::reshape(const std::vector<size_t> &new_shape) const {
         std::vector<std::shared_ptr<Node>> upStream;
         upStream.push_back(getRelatedNode());
         std::vector<Tensor> inputs;
-        inputs.push_back(*this);
+        inputs.push_back(saveForBackward(*this));
 
         const auto node = arena.invoke<ReshapeNode>(sizes(), std::move(upStream),
                                                     std::move(inputs), result_weak);
@@ -702,7 +705,7 @@ Tensor Tensor::slice(int dim, size_t start, size_t size) const {
         std::vector<std::shared_ptr<Node>> upStream;
         upStream.push_back(getRelatedNode());
         std::vector<Tensor> inputs;
-        inputs.push_back(*this);
+        inputs.push_back(saveForBackward(*this));
 
         const auto node = arena.invoke<SliceNode>(dim, start, size, std::move(upStream),
                                                   std::move(inputs), result_weak);
@@ -840,8 +843,9 @@ Tensor Tensor::concat(const Tensor &other, int dim) const {
         }
 
         std::vector<Tensor> inputs;
-        inputs.push_back(*this);
-        inputs.push_back(other);
+        inputs.reserve(2);
+        inputs.push_back(saveForBackward(*this));
+        inputs.push_back(saveForBackward(other));
 
         const auto node = arena.invoke<ConcatNode>(dim, _shape[static_cast<size_t>(dim)],
                                                    std::move(upStream), std::move(inputs),
@@ -924,7 +928,8 @@ Tensor Tensor::broadcast_to(const std::vector<size_t> &shape) const {
     if (!is_contiguous() || _storage_offset != 0 || _lazy) dense.emplace(contiguousRaw());
     const Tensor& src = dense ? *dense : *this;
 
-    Tensor result(ShapeTag{}, shape, _dtype, _device);
+    // Every CPU broadcast branch fills the entire destination.
+    Tensor result(ShapeTag{}, shape, _dtype, _device, _device != DeviceType::kCPU);
 
     size_t src_numel = numel();
     size_t dst_numel = result.numel();
@@ -1011,7 +1016,7 @@ Tensor Tensor::broadcast_to(const std::vector<size_t> &shape) const {
         owner->set_requires_grad(true);
         result.set_requires_grad(true);
         std::vector<Tensor> saved;
-        saved.emplace_back(*this);
+        saved.emplace_back(saveForBackward(*this));
         auto node = arena.invoke<BroadcastNode>(
             std::vector<std::shared_ptr<Node>>{getRelatedNode()},
             std::move(saved), std::weak_ptr<Tensor>(owner));
@@ -1334,7 +1339,12 @@ Tensor Tensor::sum() const {
     if (!is_contiguous()) materialized.emplace(contiguousRaw());
     const Tensor& flat_src = materialized ? *materialized : *this;
     Tensor flat_this = flat_src.reshapeNoGrad({N});
-    Tensor ones_1d(ShapeTag{}, {N}, _dtype, _device);
+    // This private reduction input is consumed only by the numeric kernel.
+    // SumNode / MeanNode below own the original edge.
+    flat_this.detach_autograd();
+    flat_this.set_requires_grad(false);
+    Tensor ones_1d(ShapeTag{}, {N}, _dtype, _device,
+                   _device != DeviceType::kCPU || _dtype != DType::kFloat);
     ones_1d.ones();
     Tensor result = flat_this.dot(ones_1d);  // 前向数值: Σ a_i
 
@@ -1981,9 +1991,20 @@ Tensor Tensor::mae_loss(const Tensor &target) const {
     return result;
 }
 
-std::shared_ptr<Node> Tensor::getRelatedNode() { return _autograd_meta._node; }
-std::shared_ptr<Node> Tensor::getRelatedNode() const { return _autograd_meta._node; }
+std::shared_ptr<Node> Tensor::getRelatedNode() {
+    return static_cast<const Tensor&>(*this).getRelatedNode();
+}
+std::shared_ptr<Node> Tensor::getRelatedNode() const {
+    auto& slot = _autograd_meta._node;
+    if (!_autograd_meta._deferred_leaf) return slot;
+    if (auto old = std::atomic_load(&slot)) return old;
+    auto fresh = createGradAccumulator(autogradSelf());
+    std::shared_ptr<Node> expected;
+    if (std::atomic_compare_exchange_strong(&slot, &expected, fresh)) return fresh;
+    return expected;
+}
 void Tensor::setRelatedNode(std::shared_ptr<Node> ptr) const {
+    _autograd_meta._deferred_leaf = false;
     _autograd_meta._node = std::move(ptr);
 }
 void Tensor::setGrad(std::shared_ptr<Tensor> grad) { _autograd_meta._grad = std::move(grad); }
@@ -2187,9 +2208,22 @@ Tensor Tensor::mean() const {
     if (!is_contiguous()) materialized.emplace(contiguousRaw());
     const Tensor& flat_src = materialized ? *materialized : *this;
     Tensor flat_this = flat_src.reshapeNoGrad({N});
-    Tensor ones_1d(ShapeTag{}, {N}, _dtype, _device);
+    // This private reduction input is consumed only by the numeric kernel.
+    // SumNode / MeanNode below own the original edge.
+    flat_this.detach_autograd();
+    flat_this.set_requires_grad(false);
+    Tensor ones_1d(ShapeTag{}, {N}, _dtype, _device,
+                   _device != DeviceType::kCPU || _dtype != DType::kFloat);
     ones_1d.ones();
-    Tensor result = flat_this.dot(ones_1d) * inv_n;  // 前向数值: Σ a_i / n
+    // A private rank-zero FP32 result needs one scalar multiply. Dispatching
+    // it as an inference op after removing the redundant inner graph would
+    // submit a standalone JIT job. Keep the dot result read-only and preserve
+    // its rank. Other devices and layouts retain their usual dispatch.
+    Tensor total = flat_this.dot(ones_1d);
+    Tensor result = _device == DeviceType::kCPU && _dtype == DType::kFloat &&
+                    total.dim() == 0 && total.dtype() == DType::kFloat
+                  ? Tensor(total.item<float>() * inv_n)
+                  : total * inv_n;
 
     if (AutoGrad::EnableGrad && requires_grad()) {
         auto result_ptr = std::make_shared<Tensor>(result);

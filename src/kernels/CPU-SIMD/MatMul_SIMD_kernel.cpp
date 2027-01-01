@@ -1,3 +1,4 @@
+#include <climits>
 /**
  * @file MatMul_SIMD_kernel.cpp
  * @brief CPU-SIMD 矩阵乘法算子（朴素向量化，作为 AMX 不可用时的 fallback）
@@ -72,23 +73,33 @@ Tensor MatMul_SIMD_kernel(const Tensor& a, const Tensor& b) {
         return Tensor();
     }
 
-    Tensor result(ShapeTag{}, {m, n}, a.dtype(), a.device());
+    // A beta=0 GEMM overwrites the output. The accumulating fallback below
+    // performs its own zero fill, including on non-Apple builds.
+    const bool fp32 = a.dtype() == DType::kFloat;
+    Tensor result(ShapeTag{}, {m, n}, a.dtype(), a.device(), !fp32);
+    if (!m || !n) return result;
+    if (!k) {
+        result.zero();
+        return result;
+    }
 
 #ifdef __APPLE__
     // [Eager 2026-08-27] 优先 cblas_sgemm + 转置折叠路径（macOS 专属）
-    bool transA, transB;
-    int lda, ldb;
-    const float* pa = mapToCblasView(a, m, k, transA, lda);
-    const float* pb = mapToCblasView(b, k, n, transB, ldb);
-    if (pa && pb) {
-        // 两输入均能映射为连续/转置视图 → cblas_sgemm 直读，零拷贝
-        CBLAS_TRANSPOSE cta = transA ? CblasTrans : CblasNoTrans;
-        CBLAS_TRANSPOSE ctb = transB ? CblasTrans : CblasNoTrans;
-        cblas_sgemm(CblasRowMajor, cta, ctb,
-                    (int)m, (int)n, (int)k,
-                    1.0f, pa, lda, pb, ldb,
-                    0.0f, result.data_write<float>(), (int)n);
-        return result;
+    if (fp32 && m <= INT_MAX && n <= INT_MAX && k <= INT_MAX) {
+        bool transA, transB;
+        int lda, ldb;
+        const float* pa = mapToCblasView(a, m, k, transA, lda);
+        const float* pb = mapToCblasView(b, k, n, transB, ldb);
+        if (pa && pb) {
+            // 两输入均能映射为连续/转置视图 → cblas_sgemm 直读，零拷贝
+            CBLAS_TRANSPOSE cta = transA ? CblasTrans : CblasNoTrans;
+            CBLAS_TRANSPOSE ctb = transB ? CblasTrans : CblasNoTrans;
+            cblas_sgemm(CblasRowMajor, cta, ctb,
+                        (int)m, (int)n, (int)k,
+                        1.0f, pa, lda, pb, ldb,
+                        0.0f, result.data_write<float>(), (int)n);
+            return result;
+        }
     }
 #endif
 

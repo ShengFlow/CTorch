@@ -1,3 +1,4 @@
+#include "../GradientDemand.h"
 #include "AutoGrad/Nodes/DivNode.h"
 #include "AutoGrad/Nodes/BroadcastUtils.h"
 
@@ -41,35 +42,27 @@ std::vector<GradPack> DivNode::backward(const std::vector<Tensor>& downStreamGra
 
     const Tensor& grad = downStreamGrads[0];
     
-    Tensor grad1 = grad / denominator;
-    std::vector<int> reduce_dims1 = compute_broadcast_reduce_dims(numerator.sizes(), grad1.sizes());
-    if (!reduce_dims1.empty()) {
-        grad1 = grad1.sum(reduce_dims1);
+    if (ct::autograd::detail::needs(*this, 0)) {
+        Tensor grad1 = grad / denominator;
+        std::vector<int> reduce_dims1 = compute_broadcast_reduce_dims(numerator.sizes(), grad1.sizes());
+        if (!reduce_dims1.empty()) {
+            grad1 = grad1.sum(reduce_dims1);
+        }
+        if (grad1.sizes() != numerator.sizes()) {
+            grad1 = grad1.reshapeNoGrad(numerator.sizes());
+        }
+        ret.push_back(GradPack::single(_upStreamNodes[0], std::move(grad1), 0));
     }
-    if (grad1.sizes() != numerator.sizes()) {
-        grad1 = grad1.reshapeNoGrad(numerator.sizes());
+    if (ct::autograd::detail::needs(*this, 1)) {
+        Tensor grad2 = -(_inputs[0] / (denominator * denominator)) * grad;
+        std::vector<int> reduce_dims2 = compute_broadcast_reduce_dims(denominator.sizes(), grad2.sizes());
+        if (!reduce_dims2.empty()) {
+            grad2 = grad2.sum(reduce_dims2);
+        }
+        if (grad2.sizes() != denominator.sizes()) {
+            grad2 = grad2.reshapeNoGrad(denominator.sizes());
+        }
+        ret.push_back(GradPack::single(_upStreamNodes[1], std::move(grad2), 1));
     }
-
-    ret.push_back(GradPack{
-        _upStreamNodes[0],
-        std::vector({grad1}),
-        0
-    });
-
-    Tensor grad2 = -(_inputs[0] / (denominator * denominator)) * grad;
-    std::vector<int> reduce_dims2 = compute_broadcast_reduce_dims(denominator.sizes(), grad2.sizes());
-    if (!reduce_dims2.empty()) {
-        grad2 = grad2.sum(reduce_dims2);
-    }
-    if (grad2.sizes() != denominator.sizes()) {
-        grad2 = grad2.reshapeNoGrad(denominator.sizes());
-    }
-    
-    ret.push_back(GradPack{
-        _upStreamNodes[1],
-        std::vector({grad2}),
-        1
-    });
-    
     return ret;
 }

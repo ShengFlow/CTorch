@@ -1,3 +1,4 @@
+#include "../GradientDemand.h"
 /**
  * @file ConcatNode.cpp
  * @author 苏璃珞
@@ -44,14 +45,15 @@ std::vector<GradPack> ConcatNode::backward(const std::vector<Tensor>& downStream
     }
     const std::size_t b_len = grad_out.sizes()[static_cast<std::size_t>(_dim)] - _a_dim_len;
 
-    Tensor grad_a = grad_out.sliceNoGrad(_dim, 0, _a_dim_len).contiguous();
-    Tensor grad_b = grad_out.sliceNoGrad(_dim, _a_dim_len, b_len).contiguous();
-    grad_a.requires_grad(false);
-    grad_b.requires_grad(false);
-
-    // 上游可能不需要梯度（upStreamNodes 对应项为 nullptr），GradPack 原样携带，
-    // 由反向遍历端跳过 —— 与 AddNode 的处理一致。
-    ret.push_back(GradPack{_upStreamNodes[0], std::vector({grad_a}), 0});
-    ret.push_back(GradPack{_upStreamNodes[1], std::vector({grad_b}), 1});
+    if (ct::autograd::detail::needs(*this, 0)) {
+        Tensor value = grad_out.sliceNoGrad(_dim, 0, _a_dim_len).contiguous();
+        value.requires_grad(false);
+        ret.push_back(GradPack::single(_upStreamNodes[0], std::move(value), 0));
+    }
+    if (ct::autograd::detail::needs(*this, 1)) {
+        Tensor value = grad_out.sliceNoGrad(_dim, _a_dim_len, b_len).contiguous();
+        value.requires_grad(false);
+        ret.push_back(GradPack::single(_upStreamNodes[1], std::move(value), 1));
+    }
     return ret;
 }

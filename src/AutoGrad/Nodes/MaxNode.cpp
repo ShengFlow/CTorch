@@ -1,3 +1,4 @@
+#include "../GradientDemand.h"
 #include "AutoGrad/Nodes/MaxNode.h"
 
 MaxNode::MaxNode(const std::vector<std::shared_ptr<Node>>& upStreamNodes, const std::vector<Tensor>& inputs)
@@ -28,20 +29,13 @@ std::vector<GradPack> MaxNode::backward(const std::vector<Tensor>& downStreamGra
     const Tensor& b = _inputs[1];
     const Tensor& grad_out = downStreamGrads[0];
     
-    Tensor grad_a = (a >= b) * grad_out;
-    Tensor grad_b = (a < b) * grad_out;
-
-    ret.push_back(GradPack{
-        _upStreamNodes[0],
-        std::vector({grad_a}),
-        0
-    });
-
-    ret.push_back(GradPack{
-        _upStreamNodes[1],
-        std::vector({grad_b}),
-        1
-    });
-
+    if (ct::autograd::detail::needs(*this, 0)) {
+        Tensor value = (a >= b) * grad_out;
+        ret.push_back(GradPack::single(_upStreamNodes[0], std::move(value), 0));
+    }
+    if (ct::autograd::detail::needs(*this, 1)) {
+        Tensor value = (a < b) * grad_out;
+        ret.push_back(GradPack::single(_upStreamNodes[1], std::move(value), 1));
+    }
     return ret;
 }

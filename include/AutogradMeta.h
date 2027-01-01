@@ -10,7 +10,7 @@
 
 #include <memory>
 
-class Tensor;
+inline namespace ct_abi_v3 { class Tensor; }
 class Node;
 
 /**
@@ -22,11 +22,16 @@ class Node;
  *          - _requires_grad: 是否参与自动微分计算
  *          - _grad: 梯度张量
  */
+inline namespace ct_abi_v3 {
 struct AutogradMeta {
     mutable std::shared_ptr<Tensor> _self;
     mutable std::shared_ptr<Node> _node;
     bool _requires_grad = false;
+    // Only internal value saves may defer the otherwise independent leaf.
+    // Remains set after publication so concurrent readers all use atomic loads.
+    mutable bool _deferred_leaf = false;
     std::shared_ptr<Tensor> _grad;
 };
+} // ct_abi_v3
 
 #endif // AUTOGRAD_META_H
