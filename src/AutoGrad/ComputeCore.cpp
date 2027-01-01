@@ -318,7 +318,11 @@ void ComputeCore::backward(std::shared_ptr<Node> root, bool retainGraph) {
         // 任一不满足 → result 保持空 → 走 eager node->backward(grads)。
         std::vector<GradPack> result;
 #ifndef CT_DISABLE_C3
-        if (grads.size() == 1 && !node->getInputs().empty()) {
+        // Keep tiny CPU gradients on the existing node path. Explicit policy overrides win.
+        static const bool smallFallback = !std::getenv("C3_BACKWARD_MIN_NUMEL") &&
+            !std::getenv("C3_AUTO_REGION_OFF");
+        if (grads.size() == 1 && !node->getInputs().empty() &&
+            !(smallFallback && grads[0].device()==DeviceType::kCPU && grads[0].numel()<=1024)) {
             const auto& fwd_inputs = node->getInputs();
             auto upstream = node->getUpStreamNodes();
             if (upstream.size() == fwd_inputs.size()) {

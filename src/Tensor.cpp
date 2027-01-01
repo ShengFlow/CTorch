@@ -28,6 +28,7 @@
 #include "../include/DeviceAllocator.h"
 #include "../include/CtorchScheduler.h"
 
+#include "AutoRegion.inc"
 #include <random>
 #include <cmath>
 #include <cstring>
@@ -911,21 +912,17 @@ Tensor Tensor::broadcast_to(const std::vector<size_t> &shape) const {
         char *dst_base         = result._storage.data<char>();
 
         for (size_t i = 0; i < dst_numel; ++i) {
-            std::vector<size_t> dst_indices(target_shape.size());
             size_t temp = i;
-            // 从最后一维开始分解索引
-            for (int j = static_cast<int>(target_shape.size()) - 1; j >= 0; --j) {
-                dst_indices[j] = temp % target_shape[j];
-                temp /= target_shape[j];
-            }
-
             size_t src_idx = 0;
-            for (size_t j = 0; j < current_shape.size(); ++j) {
-                size_t idx = (current_shape[j] == 1) ? 0 : dst_indices[j];
-                size_t term =
-                    checked_mul(idx, src_strides[j], "Tensor broadcast_to index term overflow");
-                src_idx =
-                    checked_add(src_idx, term, "Tensor broadcast_to index accumulation overflow");
+            // Decode each coordinate directly, avoiding one heap allocation per output element.
+            for (size_t j = target_shape.size(); j-- > 0;) {
+                const size_t coordinate = temp % target_shape[j];
+                temp /= target_shape[j];
+                const size_t idx = current_shape[j] == 1 ? 0 : coordinate;
+                const size_t term = checked_mul(idx, src_strides[j],
+                                                "Tensor broadcast_to index term overflow");
+                src_idx = checked_add(src_idx, term,
+                                      "Tensor broadcast_to index accumulation overflow");
             }
 
             if (src_idx >= src_numel) {
@@ -1106,6 +1103,7 @@ void Tensor::rand() {
 
 // 矩阵乘法
 Tensor Tensor::matmul(const Tensor &other) const {
+    CT_AUTO_REGION(op::MatMul, *this, &other);
     // 使用调度器执行矩阵乘法
     Tensor result = AutoGrad::dispatch<op::MatMul>(*this, other);
 
@@ -1142,6 +1140,7 @@ bool Tensor::check_storage_offset() const {
 
 // ReLU激活函数
 Tensor Tensor::relu() const {
+    CT_AUTO_REGION(op::ReLU, *this);
     // 简单实现ReLU激活函数
     Tensor result = AutoGrad::dispatch<op::ReLU>(*this);
 
@@ -1291,6 +1290,7 @@ template <op OpType> static Tensor binaryOpImpl(const Tensor &a, const Tensor &b
         CtorchError::throwException(ErrorPlatform::kGENERAL, ErrorType::DEVICE_COMPAT,
                                     "张量设备类型不匹配");
     }
+    if constexpr(OpType==op::Mul || OpType==op::Add) { CT_AUTO_REGION(OpType,a,&b); }
     return AutoGrad::dispatch<OpType>(a, b);
 }
 
@@ -1591,6 +1591,7 @@ template void Tensor::checkDType<int64_t>() const;
 
 // Tanh激活函数
 Tensor Tensor::tanh() const {
+    CT_AUTO_REGION(op::Tanh, *this);
     Tensor result = AutoGrad::dispatch<op::Tanh>(*this);
 
     return result;
@@ -1912,6 +1913,7 @@ void Tensor::setRelatedNode(std::shared_ptr<Node> ptr) const {
 void Tensor::setGrad(std::shared_ptr<Tensor> grad) { _autograd_meta._grad = std::move(grad); }
 // 求张量的和
 Tensor Tensor::sum(int dim, bool keepdim) const {
+    if(dim==1 && keepdim) { CT_AUTO_REGION(op::Sum,*this); }
     if (dim < 0) {
         dim += _shape.size();
     }

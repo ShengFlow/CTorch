@@ -664,25 +664,11 @@ std::optional<Tensor> CtorchScheduler::tryRegionDispatch(
                         .executeFusedWithInputs(matched_region_->kernel,
                                                 prewalk_external_inputs_, shapes,
                                                 &pre_act);
-                    // [Prewalk A+] 安全 preload preAct：融合 kernel 的 secondary 输出即为 pre-activation
-                    // （Add 输出 = ReLU 输入 = z）。仅当与当前 op(ReLU) 输入占位符同形状且非空时才注入
-                    // LazyBox，使 backward 的 data_read(z) 直接复用融合算出的 preAct，消除每次 eager 重算
-                    // MatMul/Add（~87% 的 MIMO setup 开销）。形状守卫保证不会把错误段伪装成 z1；
-                    // 融合 kernel 的平面输出 storage 由 shared_ptr 引用托管，preload 后仍保活。
-                    if (num_inputs >= 1) {
-                        const Tensor& relu_in = inputs[0];
-                        auto relu_in_lz = relu_in.lazyMaterializer();
-                        if (relu_in_lz && !pre_act.storage().empty() &&
-                            pre_act.shape() == relu_in.shape() && pre_act.numel() == relu_in.numel()) {
-                            relu_in_lz->preload(pre_act);
-                            if (prewalkDiagEnabled()) {
-                                static std::atomic<size_t> plcnt{0};
-                                if ((++plcnt) % 1000 == 1)
-                                    fprintf(stderr, "[PREWALK-DIAG] preAct preloaded into ReLU-in placeholder sz=%zu\n",
-                                            (size_t)pre_act.numel());
-                            }
-                        }
-                    }
+                    // Keep intermediate placeholders on their eager materialization path.
+                    // The hot-path graph exposes MatMul as its secondary output,
+                    // while the activation input may be MatMul + bias. Reusing it
+                    // here silently corrupts gradients when bias becomes nonzero.
+                    // Materialization preserves the actual intermediate value.
                     // [Prewalk A]（既有诊断，仅记录不注入）
                     if (!pre_act.storage().empty() && prewalkDiagEnabled()) {
                         static std::atomic<size_t> pcnt{0};

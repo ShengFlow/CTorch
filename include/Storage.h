@@ -23,6 +23,17 @@
  *       （如 StorageImpl opaque handle），或显式进行主版本升级。
  *       本项目当前不保证 ABI 稳定性，但禁止静默 ABI 破坏；详见 ABI_POLICY.md。
  */
+namespace ct::c3 {
+struct PendingStorage {
+    virtual char* resolve() = 0;
+    virtual ~PendingStorage() = default;
+};
+struct PendingOwner {
+    std::shared_ptr<PendingStorage> state;
+    void operator()(char*) const noexcept {}
+};
+inline char pendingMarker;
+}
 class Storage {
 private:
    /**
@@ -53,6 +64,20 @@ private:
     * 内存分配通过DeviceAllocator接口实现，支持多设备
     */
    std::shared_ptr<char> _data;
+   char* address() const {
+       auto* p = _data.get();
+       if (p != &ct::c3::pendingMarker) return p;
+       auto* owner = std::get_deleter<ct::c3::PendingOwner>(_data);
+       return owner ? owner->state->resolve() : p;
+   }
+public:
+   // Preserve Storage layout. All views share one deferred value and one materialization.
+   std::shared_ptr<ct::c3::PendingStorage> pendingValue() const {
+       if (_data.get() != &ct::c3::pendingMarker) return {};
+       auto* owner = std::get_deleter<ct::c3::PendingOwner>(_data);
+       return owner ? owner->state : nullptr;
+   }
+private:
 
    struct Deleter {
        std::shared_ptr<DeviceAllocator> _allocator;
@@ -211,7 +236,7 @@ public:
             return nullptr;
         }
         checkDType<T>();
-        T* result = reinterpret_cast<T*>(_data.get());
+        T* result = reinterpret_cast<T*>(address());
         return result;
     }
 
@@ -224,7 +249,7 @@ public:
     const T* data() const {
         if (_size == 0 || !_data) return nullptr;
         checkDType<T>();
-        return reinterpret_cast<const T*>(_data.get());
+        return reinterpret_cast<const T*>(address());
     }
 
     /**
@@ -254,10 +279,10 @@ public:
         if (_size > 0 && _data && new_storage._data) {
             std::shared_ptr<DeviceAllocator> allocator = AllocatorManager::getInstance().getAllocator(_device);
             if (allocator) {
-                allocator->memcpy(new_storage._data.get(), _data.get(),
+                allocator->memcpy(new_storage._data.get(), address(),
                     _size * dtypeSize(_dtype), _device, _device);
             } else {
-                std::memcpy(new_storage._data.get(), _data.get(),
+                std::memcpy(new_storage._data.get(), address(),
                     _size * dtypeSize(_dtype));
             }
         }
