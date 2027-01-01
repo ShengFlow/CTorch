@@ -71,6 +71,12 @@ jobs:
           # Reuse the pinned GoogleTest sources, never the C3 object files.
           cmake -S . -B build-eager "${opts[@]}" -DCT_DISABLE_C3=ON \
             -DFETCHCONTENT_SOURCE_DIR_GOOGLETEST="$PWD/build/_deps/googletest-src"
+          # Consumer projects can enable their own CTest suite while opting
+          # out of building and running CTorch's standalone executables.
+          cmake -S src/tests/cmake/embedded -B build-consumer "${opts[@]}" -DCT_DISABLE_C3=OFF
+
+      - name: Verify CTest isolation for embedded CTorch
+        run: ctest --test-dir build-consumer --no-tests=error --output-on-failure
 
       - name: Build Test Targets
         run: |
