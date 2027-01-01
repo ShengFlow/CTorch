@@ -14,9 +14,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             compiler: gcc-13
-          - os: macos-14
+          - os: macos-26
             compiler: apple-clang
 
     steps:
@@ -44,7 +44,7 @@ jobs:
           path: |
             /opt/homebrew/opt/llvm@18
             /opt/homebrew/Cellar/llvm@18
-          key: ${{ runner.os }}-homebrew-llvm18-v1
+          key: ${{ matrix.os }}-${{ runner.arch }}-homebrew-llvm18-v1
 
       - name: Install macOS Dependencies
         if: runner.os == 'macOS'
@@ -57,27 +57,20 @@ jobs:
           echo "LLVM_DIR=$(brew --prefix llvm@18)/lib/cmake/llvm" >> $GITHUB_ENV
           echo "MLIR_DIR=$(brew --prefix llvm@18)/lib/cmake/mlir" >> $GITHUB_ENV
 
-      - name: Configure CMake (Linux)
-        if: runner.os == 'Linux'
+      - name: Configure C3 and Eager builds
+        shell: bash
         run: |
-          cmake -B build -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCT_ENABLE_LTO=OFF \
-            -DCT_ENABLE_MLIR=ON \
-            -DFETCH_GOOGLETEST=ON \
-            -DCT_TARGET_SIMD=AUTO \
-            -DTEST_ENABLED=ON
-
-      - name: Configure CMake (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          cmake -B build -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCT_ENABLE_LTO=OFF \
-            -DCT_ENABLE_MLIR=ON \
-            -DFETCH_GOOGLETEST=ON \
-            -DOpenMP_ROOT="${OPENMP_ROOT}" \
-            -DTEST_ENABLED=ON
+          opts=(-G Ninja -DCMAKE_BUILD_TYPE=Release -DCT_ENABLE_LTO=OFF
+                -DCT_ENABLE_MLIR=ON -DFETCH_GOOGLETEST=ON -DTEST_ENABLED=ON)
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            opts+=("-DOpenMP_ROOT=$OPENMP_ROOT")
+          else
+            opts+=(-DCT_TARGET_SIMD=AUTO)
+          fi
+          cmake -S . -B build "${opts[@]}" -DCT_DISABLE_C3=OFF
+          # Reuse the pinned GoogleTest sources, never the C3 object files.
+          cmake -S . -B build-eager "${opts[@]}" -DCT_DISABLE_C3=ON \
+            -DFETCHCONTENT_SOURCE_DIR_GOOGLETEST="$PWD/build/_deps/googletest-src"
 
       - name: Build Test Targets
         run: |
@@ -94,6 +87,18 @@ jobs:
               ninja -C build -v -j 1 || true
               exit 1
             }
+
+      - name: Run runtime regressions with C3 enabled and disabled
+        shell: bash
+        run: |
+          for dir in build build-eager; do
+            echo "::group::Runtime regressions ($dir)"
+            cmake --build "$dir" --target ct_runtime_tests --parallel 2
+            C3_AOT_CACHE_DIR="$RUNNER_TEMP/ctorch-$dir" \
+              ctest --test-dir "$dir" --no-tests=error -L '^ct-runtime$' \
+                --parallel 1 --timeout 180 --output-on-failure
+            echo "::endgroup::"
+          done
 
       - name: Run Core Regression & Semantics Tests
         run: |
