@@ -76,7 +76,7 @@ Tensor MatMul_SIMD_kernel(const Tensor& a, const Tensor& b) {
     // A beta=0 GEMM overwrites the output. The accumulating fallback below
     // performs its own zero fill, including on non-Apple builds.
     const bool fp32 = a.dtype() == DType::kFloat;
-    Tensor result(ShapeTag{}, {m, n}, a.dtype(), a.device(), !fp32);
+    Tensor result(ShapeTag{}, ctorch::TensorAxis{m, n}, a.dtype(), a.device(), !fp32);
     if (!m || !n) return result;
     if (!k) {
         result.zero();

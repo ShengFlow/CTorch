@@ -1,3 +1,4 @@
+#include "AutoGrad/GradientDemand.h"
 #include <vector>
 #include <optional>
 #include <array>
@@ -523,6 +524,11 @@ Tensor Tensor::contiguousRaw() const {
 
     auto materialize = [&](auto* dst, const auto* src) {
         if (!src) return;
+        // data_read already applied the offset. Keep independent storage.
+        if (_device==DeviceType::kCPU && is_contiguous() && check_storage_offset()) {
+            std::copy_n(src,n,dst);
+            return;
+        }
         for (size_t lin = 0; lin < n; ++lin) {
             size_t off = 0;
             for (size_t d = 0; d < coord.size(); ++d) off += coord[d] * _strides[d];
@@ -873,11 +879,19 @@ public:
     using Node::Node;
     std::vector<GradPack> backward(const std::vector<Tensor>& grads) override {
         if (grads.empty()) return {};
-        const auto& shape = _inputs.front().shape();
-        auto g = grads.front().contiguous();
-        const auto axes = ctorch::autograd::compute_broadcast_reduce_dims(shape, g.shape());
-        if (!axes.empty()) g = g.sum(axes, true);
-        return {GradPack{_upStreamNodes.front(), {g.reshapeNoGrad(shape)}, 0}};
+        const auto& shape = _inputs.front().sizes();
+        const auto& incoming = grads.front();
+        const auto axes = ctorch::autograd::compute_broadcast_reduce_dims(shape, incoming.sizes());
+        // sum reads dense CPU views directly, including a nonzero storage offset.
+        // Keep the existing owned copy for no-reduction and device fallbacks.
+        const bool direct = !axes.empty() && incoming.device()==DeviceType::kCPU &&
+                            incoming.dtype()==DType::kFloat && incoming.is_contiguous() &&
+                            incoming.check_storage_offset() && !incoming.lazyMaterializer();
+        Tensor g = direct ? incoming.sum(axes,true) : incoming.contiguous();
+        if (!direct && !axes.empty()) g = g.sum(axes,true);
+        std::vector<GradPack> result;
+        ct::autograd::detail::emit(*this,result,0,g.reshapeNoGrad(shape));
+        return result;
     }
 };
 } // namespace
@@ -1343,7 +1357,7 @@ Tensor Tensor::sum() const {
     // SumNode / MeanNode below own the original edge.
     flat_this.detach_autograd();
     flat_this.set_requires_grad(false);
-    Tensor ones_1d(ShapeTag{}, {N}, _dtype, _device,
+    Tensor ones_1d(ShapeTag{}, ctorch::TensorAxis{N}, _dtype, _device,
                    _device != DeviceType::kCPU || _dtype != DType::kFloat);
     ones_1d.ones();
     Tensor result = flat_this.dot(ones_1d);  // 前向数值: Σ a_i
@@ -2070,6 +2084,17 @@ Tensor Tensor::sum(int dim, bool keepdim) const {
         // 仅当最内维归约(post_dim_elements == 1)时, 每行 dim_size 个元素才是连续的
         if (post_dim_elements == 1) {
             ctorch::kernels::simd::reduce_rows_sum_f32(data, pre_dim_elements, dim_size, result_data);
+        } else if (_device==DeviceType::kCPU && post_dim_elements>=4) {
+            // Broadcast VJP: keep the reduction axis in order, vectorize
+            // across independent contiguous output columns, not across rows.
+            for (size_t i=0; i<pre_dim_elements; ++i) {
+                auto* dst=result_data+i*post_dim_elements;
+                std::fill_n(dst,post_dim_elements,0.f);
+                for (size_t j=0; j<dim_size; ++j) {
+                    const auto* line=data+i*pre_dim_stride+j*stride_dim;
+                    for (size_t k=0; k<post_dim_elements; ++k) dst[k]+=line[k];
+                }
+            }
         } else {
             for (size_t i = 0; i < pre_dim_elements; ++i) {
                 for (size_t k = 0; k < post_dim_elements; ++k) {
@@ -2132,6 +2157,7 @@ Tensor Tensor::sum(const std::vector<int> &dims, bool keepdim) const {
     if (dims.empty()) {
         return sum();  // 空 dims = 全 reduce(与 PyTorch 语义一致)
     }
+    if (dims.size()==1) return sum(dims.front(),keepdim);
     std::vector<int> sorted_dims = dims;
     std::sort(sorted_dims.begin(), sorted_dims.end(), std::greater<int>());
 
@@ -2212,7 +2238,7 @@ Tensor Tensor::mean() const {
     // SumNode / MeanNode below own the original edge.
     flat_this.detach_autograd();
     flat_this.set_requires_grad(false);
-    Tensor ones_1d(ShapeTag{}, {N}, _dtype, _device,
+    Tensor ones_1d(ShapeTag{}, ctorch::TensorAxis{N}, _dtype, _device,
                    _device != DeviceType::kCPU || _dtype != DType::kFloat);
     ones_1d.ones();
     // A private rank-zero FP32 result needs one scalar multiply. Dispatching

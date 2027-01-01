@@ -51,7 +51,7 @@ std::vector<GradPack> DotNode::backward(const std::vector<Tensor>& downStreamGra
         const float* src = other.data_read<float>();
         float* dst = value.data_write<float>();
         for (size_t i = 0; i < n; ++i) dst[i] = g * src[i];
-        ret.push_back(GradPack::single(_upStreamNodes[index], std::move(value), static_cast<int>(index)));
+        ct::autograd::detail::emit(*this,ret,index,std::move(value));
     };
     emit(0, x, w);
     emit(1, w, x);

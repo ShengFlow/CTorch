@@ -12,6 +12,8 @@
 #define CTORCH_BROADCAST_UTILS_H
 
 #include <cstddef>
+#include <type_traits>
+#include "TensorLayout.h"
 #include <vector>
 
 #include "CtorchError.h"
@@ -29,9 +31,8 @@ namespace autograd {
  * @param grad_shape  下游梯度张量的形状（通常大于等于 input_shape 的维度）
  * @return 需要归约的维度索引列表（按升序排列）
  */
-inline std::vector<int> compute_broadcast_reduce_dims(
-    const std::vector<size_t>& input_shape,
-    const std::vector<size_t>& grad_shape) {
+inline std::vector<int> broadcast_axes(ShapeView input_shape, ShapeView grad_shape) {
+    if (std::equal(input_shape.begin(),input_shape.end(),grad_shape.begin(),grad_shape.end())) return {};
     // 前置条件：合法的 PyTorch/NumPy 广播要求 input 维度数不超过 grad 维度数。
     //
     // [Fix 2026-09-17] 例外：input 多出来的**前导维度若全为 1**，等价于标量，
@@ -67,6 +68,15 @@ inline std::vector<int> compute_broadcast_reduce_dims(
     return reduce_dims;
 }
 
+inline std::vector<int> compute_broadcast_reduce_dims(
+    const std::vector<size_t>& in, const std::vector<size_t>& grad) {
+    return broadcast_axes(in, grad);
+}
+// A constrained overload keeps calls with brace lists unambiguous.
+template<class A, class B> requires (std::is_same_v<A,TensorAxis> && std::is_same_v<B,TensorAxis>)
+inline std::vector<int> compute_broadcast_reduce_dims(const A& in, const B& grad) {
+    return broadcast_axes(ShapeView(in.data(),in.size()), ShapeView(grad.data(),grad.size()));
+}
 } // namespace autograd
 } // namespace ctorch
 

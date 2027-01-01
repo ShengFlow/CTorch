@@ -1,3 +1,4 @@
+#include "../GradientDemand.h"
 /**
  * @file MeanNode.cpp
  * @brief 全 reduce mean 节点实现
@@ -42,6 +43,6 @@ std::vector<GradPack> MeanNode::backward(const std::vector<Tensor>& downStreamGr
                       input.device() != DeviceType::kCPU || input.dtype() != DType::kFloat);
     fill_f32(grad_input.data_write<float>(), input.numel(), g);
 
-    ret.push_back(GradPack::single(_upStreamNodes[0], std::move(grad_input), 0));
+    ct::autograd::detail::emit(*this,ret,0,std::move(grad_input));
     return ret;
 }

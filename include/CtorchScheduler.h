@@ -379,7 +379,7 @@ public:
         // [区域融合] 快速路径：预走模式中跳过 dtype/shape 检查，直接调用 tryRegionDispatch
         if (prewalk_state_ == PrewalkState::kPrewalking && ct::c3::regionFusionEnabled()
                 && ct::detail::isRegionCandidateOp(OpType)) {
-            std::array<Tensor, 2> region_in = {a, b};
+            std::array<Tensor, 2> region_in = {Tensor::saveForBackward(a), Tensor::saveForBackward(b)};
             auto region_result = tryRegionDispatch(OpType, region_in.data(), region_in.size(), getTargetDevice(a, b));
             if (region_result.has_value()) {
                 return std::move(region_result.value());
@@ -431,7 +431,7 @@ public:
         #ifndef CT_DISABLE_C3
         // [区域融合] 预走/匹配检查
         if (ct::c3::regionFusionEnabled() && ct::detail::isRegionCandidateOp(OpType)) {
-            std::array<Tensor, 2> region_inputs = {a, b};
+            std::array<Tensor, 2> region_inputs = {Tensor::saveForBackward(a), Tensor::saveForBackward(b)};
 #ifdef C3_DISPATCH_TIMING
             t1 = std::chrono::high_resolution_clock::now();
             g_vec_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
@@ -517,8 +517,8 @@ public:
         // 用跟 tryExecute 一致的 hash 算法 (a, b 分开 hash 组合)
         // [修复 2026-08-15] 允许在 autograd 期间记录调用，以便触发前向区域融合编译！
         if (target_dev != DeviceType::kMPS) {
-            ct::c3::C3HotPathManager::instance().recordCall(
-                OpType, target_dev, a.shape(), b.shape(),
+            ct::c3::C3HotPathManager::instance().recordViews(
+                OpType, target_dev, a.shape_view(), b.shape_view(),
                 in_autograd);
         }
 #endif
@@ -592,18 +592,18 @@ public:
             //   - 二元非 MatMul: 1 external（inputs[0] 是 chain）
             //   - 一元: 0 external（input 是 chain）
             // [Dev 2026-08-11] 环形缓冲 push: 固定容量, 无 realloc / erase(begin()) 前移
-            PrewalkEntry entry;
+            auto& entry=prewalkAt(prewalk_cache_count_);
+            entry.original_inputs.clear();
             entry.op_type = OpType;
             if constexpr (OpType == op::MatMul) {
-                entry.original_inputs = {a, b};
+                entry.original_inputs.reserve(2);
+                entry.original_inputs.emplace_back(Tensor::saveForBackward(a));
+                entry.original_inputs.emplace_back(Tensor::saveForBackward(b));
             } else if constexpr (OpType == op::Add || OpType == op::Sub ||
                                  OpType == op::Mul || OpType == op::Div ||
                                  OpType == op::CE) {
-                entry.original_inputs = {b};
-            } else {
-                entry.original_inputs = {};
+                entry.original_inputs.emplace_back(Tensor::saveForBackward(b));
             }
-            prewalkAt(prewalk_cache_count_) = std::move(entry);
             if (prewalk_cache_count_ < kPrewalkCacheCapacity) {
                 ++prewalk_cache_count_;
             } else {
@@ -649,8 +649,7 @@ public:
 #ifndef CT_DISABLE_C3
         // [区域融合] 预走/匹配检查
         if (ct::c3::regionFusionEnabled() && ct::detail::isRegionCandidateOp(OpType)) {
-            std::array<Tensor, 1> region_inputs = {a};
-            auto region_result = tryRegionDispatch(OpType, region_inputs.data(), region_inputs.size(), target_dev);
+            auto region_result = tryRegionDispatch(OpType, &a, 1, target_dev);
             if (region_result.has_value()) {
                 return std::move(region_result.value());
             }
@@ -700,7 +699,7 @@ public:
 #ifndef CT_DISABLE_C3
         // 记录热路径：修复允许在 autograd 期间记录，以便进行前向区域融合
         if (target_dev != DeviceType::kMPS) {
-            ct::c3::C3HotPathManager::instance().recordCall(OpType, target_dev, a.shape(), {},
+            ct::c3::C3HotPathManager::instance().recordViews(OpType, target_dev, a.shape_view(), {},
                 in_autograd_u);
         }
 #endif
@@ -749,10 +748,9 @@ public:
 
             // DEBT-NEW-7:同步更新 prewalk_cache_。一元 op 的 input 是 chain,无 external
             // [Dev 2026-08-11] 环形缓冲 push
-            PrewalkEntry entry;
+            auto& entry=prewalkAt(prewalk_cache_count_);
+            entry.original_inputs.clear();
             entry.op_type = OpType;
-            entry.original_inputs = {};  // 一元 op:无 external input
-            prewalkAt(prewalk_cache_count_) = std::move(entry);
             if (prewalk_cache_count_ < kPrewalkCacheCapacity) {
                 ++prewalk_cache_count_;
             } else {

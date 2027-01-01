@@ -51,7 +51,7 @@ std::vector<GradPack> DivNode::backward(const std::vector<Tensor>& downStreamGra
         if (grad1.sizes() != numerator.sizes()) {
             grad1 = grad1.reshapeNoGrad(numerator.sizes());
         }
-        ret.push_back(GradPack::single(_upStreamNodes[0], std::move(grad1), 0));
+        ct::autograd::detail::emit(*this,ret,0,std::move(grad1));
     }
     if (ct::autograd::detail::needs(*this, 1)) {
         Tensor grad2 = -(_inputs[0] / (denominator * denominator)) * grad;
@@ -62,7 +62,7 @@ std::vector<GradPack> DivNode::backward(const std::vector<Tensor>& downStreamGra
         if (grad2.sizes() != denominator.sizes()) {
             grad2 = grad2.reshapeNoGrad(denominator.sizes());
         }
-        ret.push_back(GradPack::single(_upStreamNodes[1], std::move(grad2), 1));
+        ct::autograd::detail::emit(*this,ret,1,std::move(grad2));
     }
     return ret;
 }

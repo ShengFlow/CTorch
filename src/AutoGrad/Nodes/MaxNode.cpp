@@ -31,11 +31,11 @@ std::vector<GradPack> MaxNode::backward(const std::vector<Tensor>& downStreamGra
     
     if (ct::autograd::detail::needs(*this, 0)) {
         Tensor value = (a >= b) * grad_out;
-        ret.push_back(GradPack::single(_upStreamNodes[0], std::move(value), 0));
+        ct::autograd::detail::emit(*this,ret,0,std::move(value));
     }
     if (ct::autograd::detail::needs(*this, 1)) {
         Tensor value = (a < b) * grad_out;
-        ret.push_back(GradPack::single(_upStreamNodes[1], std::move(value), 1));
+        ct::autograd::detail::emit(*this,ret,1,std::move(value));
     }
     return ret;
 }

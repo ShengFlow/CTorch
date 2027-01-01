@@ -48,12 +48,12 @@ std::vector<GradPack> ConcatNode::backward(const std::vector<Tensor>& downStream
     if (ct::autograd::detail::needs(*this, 0)) {
         Tensor value = grad_out.sliceNoGrad(_dim, 0, _a_dim_len).contiguous();
         value.requires_grad(false);
-        ret.push_back(GradPack::single(_upStreamNodes[0], std::move(value), 0));
+        ct::autograd::detail::emit(*this,ret,0,std::move(value));
     }
     if (ct::autograd::detail::needs(*this, 1)) {
         Tensor value = grad_out.sliceNoGrad(_dim, _a_dim_len, b_len).contiguous();
         value.requires_grad(false);
-        ret.push_back(GradPack::single(_upStreamNodes[1], std::move(value), 1));
+        ct::autograd::detail::emit(*this,ret,1,std::move(value));
     }
     return ret;
 }

@@ -25,7 +25,7 @@ MulNode::MulNode(std::vector<std::shared_ptr<Node>>&& upStreamNodes, std::vector
 
 std::vector<GradPack> MulNode::backward(const std::vector<Tensor>& downStreamGrads) {
     std::vector<GradPack> ret;
-    ret.reserve(2);
+    if (!ct::autograd::detail::collecting(*this)) ret.reserve(2);
 
     if (_inputs.size() != 2) {
         CtorchError::error(ErrorPlatform::kAutoDiff, ErrorType::UNKNOWN, "MulNode: 输入数量错误");
@@ -54,7 +54,7 @@ std::vector<GradPack> MulNode::backward(const std::vector<Tensor>& downStreamGra
             grad_input = grad_input.reshapeNoGrad(input.sizes());
         }
 
-        ret.push_back(GradPack::single(_upStreamNodes[i], std::move(grad_input), static_cast<int>(i)));
+        ct::autograd::detail::emit(*this,ret,i,std::move(grad_input));
     }
     
     return ret;

@@ -47,6 +47,8 @@ extern "C" void MPS_markBufferModified(void* ptr, size_t bytes);
 inline namespace ct_abi_v3 { class Tensor; }
 class Node;
 class DataCore;
+class CtorchScheduler;
+namespace ct::c3 { struct BackwardFeed; }
 
 // ======================= 存储类 (Storage) =======================
 
@@ -240,6 +242,8 @@ class Tensor {
 
   private:
     friend class ::DataCore;
+    friend class ::CtorchScheduler;
+    friend struct ct::c3::BackwardFeed;
     struct SavedTag {};
     // Same storage, offset, layout and materializer as a public shallow copy.
     // The real upstream edge lives in Node, never in this saved value.

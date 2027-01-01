@@ -50,6 +50,25 @@ int main(){
     hot("tanh",[&]{verify((x.matmul(w)+b.broadcast_to({8,32})).tanh(),std::tanh(.75f));});
     hot("ew",[&]{verify((x*2.f+.25f).tanh(),std::tanh(.75f));});
     hot("reduce",[&]{verify((x*2.f+.25f).sum(1,true),12.f);});
+    // A dense reduction must never be sliced at flat input offsets.
+    // Exercise the exact threshold, sub-vector widths, odd tails and alias reads.
+    for (const auto cols : {3u, 7u, 129u, 512u}) {
+        const size_t rows = cols == 512 ? 512 : 31;
+        auto left = make({rows,cols},0), add = make({rows,cols},0);
+        std::vector<double> expected(rows);
+        for (size_t i=0;i<rows*cols;++i) {
+            float a = float(int(i%31)-15)/32, c = float(int(i%11)-5)/16;
+            left.data_write<float>()[i] = a;
+            add.data_write<float>()[i] = c;
+            expected[i/cols] += double(a)*a+c;
+        }
+        hot("reduce",[&]{
+            auto y = (left*left+add).sum(1,true);
+            require(y.shape()==std::vector<size_t>{rows,1});
+            auto* result = y.data_read<float>();
+            for (size_t j=0;j<rows;++j) require(result[j]==expected[j]);
+        });
+    }
     auto a=x.matmul(w);
     auto alias=a.shallow();
     auto z=a+b;

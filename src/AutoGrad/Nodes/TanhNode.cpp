@@ -1,3 +1,4 @@
+#include "../GradientDemand.h"
 #include "AutoGrad/Nodes/TanhNode.h"
 
 TanhNode::TanhNode(const std::vector<std::shared_ptr<Node>>& upStreamNodes,const std::vector<Tensor>& inputs)
@@ -23,11 +24,11 @@ std::vector<GradPack> TanhNode::backward(const std::vector<Tensor>& downStreamGr
     if (result) {
         const Tensor& y = *result;
         Tensor grad = (1 - y * y) * downStreamGrads[0];
-        ret.push_back(GradPack::single(_upStreamNodes[0], std::move(grad), 0));
+        ct::autograd::detail::emit(*this,ret,0,std::move(grad));
     } else {
         Tensor tanh_input = _inputs[0].tanh();
         Tensor grad = (1 - tanh_input * tanh_input) * downStreamGrads[0];
-        ret.push_back(GradPack::single(_upStreamNodes[0], std::move(grad), 0));
+        ct::autograd::detail::emit(*this,ret,0,std::move(grad));
     }
     
     return ret;

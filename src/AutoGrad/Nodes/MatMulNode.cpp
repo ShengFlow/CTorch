@@ -25,7 +25,7 @@ MatMulNode::MatMulNode(std::vector<std::shared_ptr<Node>>&& upStreamNodes, std::
 
 std::vector<GradPack> MatMulNode::backward(const std::vector<Tensor>& downStreamGrads) {
     std::vector<GradPack> ret;
-    ret.reserve(2);
+    if (!ct::autograd::detail::collecting(*this)) ret.reserve(2);
 
     // 对于矩阵乘法，导数是：
     // 对于第一个输入，导数是 downStreamGrads[0] * other^T
@@ -62,11 +62,11 @@ std::vector<GradPack> MatMulNode::backward(const std::vector<Tensor>& downStream
     const auto& grad = incoming.dim() == 0 && !getResultShape().empty() ? expanded : incoming;
     if (ct::autograd::detail::needs(*this, 0)) {
         Tensor value = grad.matmul(B.transpose(0, 1));
-        ret.push_back(GradPack::single(_upStreamNodes[0], std::move(value), 0));
+        ct::autograd::detail::emit(*this,ret,0,std::move(value));
     }
     if (ct::autograd::detail::needs(*this, 1)) {
         Tensor value = A.transpose(0, 1).matmul(grad);
-        ret.push_back(GradPack::single(_upStreamNodes[1], std::move(value), 1));
+        ct::autograd::detail::emit(*this,ret,1,std::move(value));
     }
     return ret;
 }

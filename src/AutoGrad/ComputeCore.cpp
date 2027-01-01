@@ -34,6 +34,7 @@ struct BackwardContext {
         Node* key;
         std::vector<Tensor> grads;
     };
+    ct::autograd::detail::GradientScratch scratch;
     std::vector<Slot> slots;
     std::vector<size_t> index;  // 0 means empty, otherwise slot number + 1
     std::vector<size_t> ready;
@@ -89,6 +90,7 @@ struct BackwardContext {
     }
     void release() {
         // Drop every Tensor and graph reference, also on exceptions.
+        scratch.pending.clear();
         slots.clear();
         ready.clear();
         head=0;
@@ -329,6 +331,7 @@ void ComputeCore::backward(std::shared_ptr<Node> root, bool retainGraph) {
         return !(e && std::string(e)=="1");
     }();
     ctx.prepare(root.get(),reset);
+    ctx.slots[0].grads=ctx.scratch.take();
 
     const std::vector<size_t>& root_shape = root->getResultShape();
     auto root_result = root->getResult();
@@ -368,30 +371,30 @@ void ComputeCore::backward(std::shared_ptr<Node> root, bool retainGraph) {
                 // 记录反向节点序列（累积频次触发反向融合异步编译）。
                 // 内部仅登记 supportsNodeType 的 element-wise 节点；多输入节点安全跳过。
                 // 必须在 tryExecuteBackward 之前调用，使序列频次在 execute 前已累计。
-                ct::c3::C3BackwardCapture::getInstance().recordBackwardNode(
+                if (fwd_inputs.size()==1 && ct::c3::C3BackwardCapture::supportsNodeType(typeid(*node).name()))
+                    ct::c3::C3BackwardCapture::getInstance().recordBackwardNode(
                     typeid(*node).name(),
                     grads[0].sizes(),
                     fwd_inputs[0].sizes(),
                     fwd_inputs);
                 std::optional<std::vector<Tensor>> c3_result_box;
             { BwSegGuard _g(BwSeg::MIMO);
-              c3_result_box = ct::c3::C3BackwardCapture::getInstance().tryExecuteBackward(
+              c3_result_box = ct::c3::C3BackwardCapture::getInstance().tryEngineBackward(
                     node, grads[0], fwd_inputs);
             }
             if (c3_result_box.has_value() && c3_result_box->size() == fwd_inputs.size()) {
                     bool shape_ok = true;
                     for (size_t i = 0; i < c3_result_box->size(); ++i) {
-                        if ((*c3_result_box)[i].sizes() != fwd_inputs[i].sizes()) {
+                        if (upstream[i] && (*c3_result_box)[i].sizes() != fwd_inputs[i].sizes()) {
                             shape_ok = false;
                             break;
                         }
                     }
                     if (shape_ok) {
-                        result.reserve(c3_result_box->size());
+                        ctx.scratch.pending.reserve(c3_result_box->size());
                         for (size_t i = 0; i < c3_result_box->size(); ++i) {
                             if (!upstream[i]) continue;
-                            result.push_back(GradPack{
-                                upstream[i], {(*c3_result_box)[i]}, static_cast<int>(i)});
+                            ctx.scratch.push(upstream[i],std::move((*c3_result_box)[i]),static_cast<int>(i));
                         }
 #ifdef CT_DEBUG
                         std::cerr << "[DBG-C3BW-WIRE] node=" << typeid(*node).name()
@@ -410,12 +413,12 @@ void ComputeCore::backward(std::shared_ptr<Node> root, bool retainGraph) {
             }
         }
 #endif
-        if (result.empty()) {
+        if (ctx.scratch.pending.empty()) {
             { BwSegGuard _g(BwSeg::NBWD);
               // [BW-NBWD 2026-08-27] env C3_BW_SEG=1：按 node 类型分桶 eager backward 耗时
               if (BwSeg::on()) {
                   auto tm0 = std::chrono::steady_clock::now();
-                  result = ct::autograd::detail::engineBackward(*node, grads);
+                  result = ct::autograd::detail::engineBackward(*node, grads, &ctx.scratch);
                   uint64_t d = (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(
                       std::chrono::steady_clock::now() - tm0).count();
                   static thread_local std::unordered_map<std::string,uint64_t> nm, nc;
@@ -430,12 +433,18 @@ void ComputeCore::backward(std::shared_ptr<Node> root, bool retainGraph) {
                       fprintf(stderr, "\n");
                   }
               } else {
-                  result = ct::autograd::detail::engineBackward(*node, grads);
+                  result = ct::autograd::detail::engineBackward(*node, grads, &ctx.scratch);
               }
             }
         }
 
         BwSegGuard timer(BwSeg::ADD);
+        ctx.scratch.recycle(grads);
+        for(auto& pack:ctx.scratch.pending) {
+            ctx.add(pack);
+            ctx.scratch.recycle(pack._grad);
+        }
+        ctx.scratch.pending.clear();
         for(auto& pack:result) ctx.add(pack);
     }
 

@@ -837,15 +837,13 @@ std::optional<Tensor> CtorchScheduler::tryRegionDispatch(
         return std::nullopt;
     }
 
-    // 读取 trace 快照
-    std::vector<op> trace_snapshot;
-    {
-        std::lock_guard<std::mutex> lk(region_trace_mutex_);
-        trace_snapshot = region_trace_;
-    }
-
-    // 构建 extended trace: [current trace] + [current op]
-    std::vector<op> extended = trace_snapshot;
+    // The writer recycles prewalk vectors. Keep the trace and all reads
+    // of the matching slots in the same lock, including the owning copy.
+    // Never enter a materializer or a JIT kernel with this mutex held.
+    std::unique_lock<std::mutex> snapshot(region_trace_mutex_);
+    std::vector<op> extended;
+    extended.reserve(region_trace_.size()+1);
+    extended.insert(extended.end(),region_trace_.begin(),region_trace_.end());
     extended.push_back(op_type);
     auto extended_prefix = ct::c3::RollingHash::computePrefixHashes(extended);
     if (extended_prefix.size() < 2) {
@@ -858,7 +856,7 @@ std::optional<Tensor> CtorchScheduler::tryRegionDispatch(
     uint64_t shape_hash = 0;
     if (op_type == op::MatMul) {
         if (num_inputs > 0) {
-            for (auto s : inputs[0].shape()) {
+            for (auto s : inputs[0].shape_view()) {
                 shape_hash = shape_hash * 31 + s + 1;
             }
         }
@@ -866,7 +864,7 @@ std::optional<Tensor> CtorchScheduler::tryRegionDispatch(
         for (size_t li = prewalk_cache_count_; li-- > 0;) {
             const auto& e = prewalkAt(li);
             if (e.op_type == op::MatMul && !e.original_inputs.empty()) {
-                for (auto s : e.original_inputs.front().shape()) {
+                for (auto s : e.original_inputs.front().shape_view()) {
                     shape_hash = shape_hash * 31 + s + 1;
                 }
                 break;
@@ -905,7 +903,7 @@ std::optional<Tensor> CtorchScheduler::tryRegionDispatch(
         const auto& first_cached = prewalkAt(prewalk_cache_count_ - needed).original_inputs;
         if (!first_cached.empty()) {
             const auto& expected_shape = match->first_input_shapes.front();
-            const auto& actual_shape = first_cached.front().shape();
+            const auto& actual_shape = first_cached.front().sizes();
             if (expected_shape != actual_shape) {
                 return std::nullopt;
             }
@@ -919,6 +917,7 @@ std::optional<Tensor> CtorchScheduler::tryRegionDispatch(
             external_inputs.push_back(t);
         }
     }
+    snapshot.unlock();
     if (op_type == op::MatMul) {
         for (size_t k = 0; k < num_inputs; ++k) external_inputs.push_back(inputs[k]);
     } else if (num_inputs > 1) {
@@ -1016,10 +1015,11 @@ void CtorchScheduler::resetRegionFusion() {
     {
         std::lock_guard<std::mutex> lk(region_trace_mutex_);
         region_trace_.clear();
+        prewalk_cache_count_ = 0;
+        prewalk_cache_head_ = 0;
+        for (auto& entry:prewalk_cache_) entry.original_inputs.clear();
     }
     prewalk_state_ = PrewalkState::kIdle;
-    prewalk_cache_count_ = 0;
-    prewalk_cache_head_ = 0;
     matched_region_.reset();
     prewalk_pos_ = 0;
     prewalk_external_inputs_.clear();

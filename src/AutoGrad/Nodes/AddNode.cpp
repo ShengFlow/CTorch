@@ -27,7 +27,7 @@ AddNode::AddNode(std::vector<std::shared_ptr<Node>>&& upStreamNodes, std::vector
 
 std::vector<GradPack> AddNode::backward(const std::vector<Tensor>& downStreamGrads) {
     std::vector<GradPack> ret;
-    ret.reserve(2);
+    if (!ct::autograd::detail::collecting(*this)) ret.reserve(2);
     if (downStreamGrads.empty()) {
         return ret;
     }
@@ -49,7 +49,7 @@ std::vector<GradPack> AddNode::backward(const std::vector<Tensor>& downStreamGra
             grad_input = grad_input.reshapeNoGrad(input.sizes());
         }
 
-        ret.push_back(GradPack::single(_upStreamNodes[i], std::move(grad_input), static_cast<int>(i)));
+        ct::autograd::detail::emit(*this,ret,i,std::move(grad_input));
     }
     return ret;
 }
