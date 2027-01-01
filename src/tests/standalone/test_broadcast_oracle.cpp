@@ -24,4 +24,11 @@ int main(){
 #ifndef CT_DISABLE_C3
  ct::c3::ProcessSession session;
 #endif
- AutoGrad::EnableGrad=false;test({3},{8,3},false);test({1,3},{8,3},false);test({2,1,4},{2,8,4},false);test({1,1,1},{4,8,16},false);test({3,2},{4,2,3},true);test({2,1,3},{5,2,7,3},false);test({1},{3,0,4},false);puts("broadcast oracle PASS");}
+ AutoGrad::EnableGrad=false;test({3},{8,3},false);test({1,3},{8,3},false);test({2,1,4},{2,8,4},false);test({1,1,1},{4,8,16},false);test({3,2},{4,2,3},true);test({2,1,3},{5,2,7,3},false);test({1},{3,0,4},false);
+ for(size_t rank : {7u,8u,9u,16u}) {
+    V a(rank,1), b(rank,1); a[0]=2; a[1]=3; b[0]=3; b[1]=2; b.back()=4;
+    test(a,b,true);
+    b.assign(rank,1); b[0]=2; b[rank-3]=2; b[rank-2]=5; b.back()=3;
+    test({2,1,3},b,false);
+ }
+ puts("broadcast oracle PASS");}

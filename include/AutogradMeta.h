@@ -23,7 +23,7 @@ class Node;
  *          - _grad: 梯度张量
  */
 struct AutogradMeta {
-    std::shared_ptr<Tensor> _self;
+    mutable std::shared_ptr<Tensor> _self;
     mutable std::shared_ptr<Node> _node;
     bool _requires_grad = false;
     std::shared_ptr<Tensor> _grad;

@@ -28,6 +28,13 @@ struct GradPack{
     std::vector<Tensor> _grad;
     /** @brief 当前梯度对应的输入索引 */
     int _idx{0};
+
+    // The caller transfers its last local reference. Never move from saved inputs.
+    static GradPack single(const std::shared_ptr<Node>& node, Tensor&& value, int idx) {
+        GradPack pack{node, {}, idx};
+        pack._grad.emplace_back(std::move(value));
+        return pack;
+    }
 };
 
 
@@ -38,6 +45,7 @@ struct GradPack{
  *          负责管理上游节点、输入张量、输出张量引用以及依赖计数。
  */
 class Node {
+    friend class ComputeCore; // Reuse the completed backward schedule without changing layout.
 protected:
     /** @brief 上游节点列表 */
     std::vector<std::shared_ptr<Node>> _upStreamNodes;

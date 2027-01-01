@@ -74,6 +74,6 @@ std::vector<GradPack> DimReduceNode::backward(const std::vector<Tensor>& downStr
         }
     }
 
-    ret.push_back(GradPack{_upStreamNodes[0], std::vector({grad_input}), 0});
+    ret.push_back(GradPack::single(_upStreamNodes[0], std::move(grad_input), 0));
     return ret;
 }

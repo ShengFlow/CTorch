@@ -1,4 +1,21 @@
+#include <vector>
 #include <optional>
+#include <array>
+#include <span>
+
+namespace {
+// Borrowed only inside one operation. No changes to Tensor's vector references.
+struct RankScratch {
+    std::array<size_t, 8> local{};
+    std::vector<size_t> overflow;
+    std::span<size_t> zeros(size_t rank) {
+        if (rank <= local.size()) return {local.data(),rank};
+        overflow.resize(rank);
+        return overflow;
+    }
+};
+}
+
 #include "AutoGrad/Nodes/BroadcastUtils.h"
 /**
  * @file Tensor.cpp
@@ -76,7 +93,7 @@ std::shared_ptr<Node> Tensor::createGradAccumulator(const std::shared_ptr<Tensor
 void Tensor::requires_grad(bool key) {
     _autograd_meta._requires_grad = key;
     if (key && !_autograd_meta._node) {
-        auto grad_accumulator = std::make_shared<GradAccumulator>(_autograd_meta._self);
+        auto grad_accumulator = std::make_shared<GradAccumulator>(getWeakPtr());
         _autograd_meta._node  = grad_accumulator;
     }
 }
@@ -293,19 +310,55 @@ Tensor Tensor::operator[](size_t index) const {
 }
 
 // 创建一个新的张量，形状相同，数据不同
+namespace {
+// A layout conversion preserves logical indices. Only floating casts change the VJP dtype.
+class LayoutNode final : public Node {
+public:
+    using Node::Node;
+    std::vector<GradPack> backward(const std::vector<Tensor>& grads) override {
+        if (grads.empty()) return {};
+        const auto& input = _inputs.front();
+        Tensor g = grads.front().contiguous();
+        if (g.dtype() != input.dtype()) g = g.to(input.dtype());
+        if (g.device() != input.device()) g = g.to(input.device());
+        if (g.shape() != input.shape()) g = g.reshapeNoGrad(input.shape());
+        return {GradPack{_upStreamNodes.front(), {g}, 0}};
+    }
+};
+} // namespace
+
+void Tensor::connectLayout(Tensor& result) const {
+    auto floating = [](DType d){return d == DType::kFloat || d == DType::kDouble;};
+    if (!AutoGrad::EnableGrad || !requires_grad() || !floating(_dtype) || !floating(result._dtype)) {
+        result._autograd_meta._requires_grad = false;
+        result.detach_autograd();
+        return;
+    }
+    auto& arena = Arena::getInstance();
+    if (!getRelatedNode()) setRelatedNode(arena.invoke<GradAccumulator>(getWeakPtr()));
+    auto owner = std::make_shared<Tensor>(result);
+    auto node = arena.invoke<LayoutNode>(
+        std::vector<std::shared_ptr<Node>>{getRelatedNode()},
+        std::vector<Tensor>{*this}, std::weak_ptr<Tensor>(owner));
+    getRelatedNode()->increase();
+    node->setResultOwner(std::move(owner));
+    result._autograd_meta._requires_grad = true;
+    result.setRelatedNode(std::move(node));
+}
+
 Tensor Tensor::clone() const {
-    Tensor result(*this);
-    result._storage = _storage.clone();
+    Tensor result = _lazy ? contiguousRaw() : detach();
+    connectLayout(result);
     return result;
 }
 
 Tensor Tensor::to(DType dtype) const {
     if (_dtype == dtype) {
-        return *this;
+        Tensor result(*this);
+        connectLayout(result);
+        return result;
     }
-    if (!is_contiguous()) {
-        return contiguous().to(dtype);
-    }
+    if (!is_contiguous()) return contiguous().to(dtype);
 
     Tensor result(ShapeTag{}, _shape, dtype, _device);
     size_t n = numel();
@@ -371,6 +424,7 @@ Tensor Tensor::to(DType dtype) const {
         break;
     }
 
+    connectLayout(result);
     return result;
 }
 
@@ -449,13 +503,20 @@ bool Tensor::is_contiguous() const {
 }
 
 Tensor Tensor::contiguous() const {
+    Tensor result = contiguousRaw();
+    connectLayout(result);
+    return result;
+}
+
+Tensor Tensor::contiguousRaw() const {
     if (is_contiguous() && _storage_offset == 0 && !_lazy) return *this;
 
     // 按 strides 逐元素物化(含 _storage_offset 并触发 lazy 物化)。
     Tensor result(ShapeTag{}, _shape, _dtype, _device, false);
     const size_t n = numel();
     if (n == 0) return result;
-    std::vector<size_t> coord(_shape.size(), 0);
+    RankScratch scratch;
+    auto coord = scratch.zeros(_shape.size());
 
     auto materialize = [&](auto* dst, const auto* src) {
         if (!src) return;
@@ -713,8 +774,8 @@ Tensor Tensor::concatNoGrad(const Tensor &other, int dim) const {
 
     // 非连续输入先物化：块拷贝假设每个外层块在内存中连续，
     // 只有连续张量满足该假设（contiguous 对已连续张量直接返回自身副本）。
-    const Tensor a_buf = is_contiguous() ? Tensor() : contiguous();
-    const Tensor b_buf = other.is_contiguous() ? Tensor() : other.contiguous();
+    const Tensor a_buf = is_contiguous() ? Tensor() : contiguousRaw();
+    const Tensor b_buf = other.is_contiguous() ? Tensor() : other.contiguousRaw();
     const Tensor &a = is_contiguous() ? *this : a_buf;
     const Tensor &b = other.is_contiguous() ? other : b_buf;
 
@@ -826,16 +887,14 @@ Tensor Tensor::broadcast_to(const std::vector<size_t> &shape) const {
                                     "broadcast_to cannot discard input dimensions");
     }
 
-    // 步骤2：计算广播后的形状和当前张量的扩展形状
-    std::vector<size_t> current_shape = _shape;
-    std::vector<size_t> target_shape  = shape;
-
-    // 补全维度，确保两个张量的维度数相同
-    while (current_shape.size() < target_shape.size()) {
-        current_shape.insert(current_shape.begin(), 1);
-    }
-    while (target_shape.size() < current_shape.size()) {
-        target_shape.insert(target_shape.begin(), 1);
+    const auto& target_shape = shape;
+    RankScratch padded;
+    std::span<const size_t> current_shape(_shape);
+    if (shape.size() != _shape.size()) {
+        auto dims = padded.zeros(shape.size());
+        std::fill_n(dims.begin(), shape.size()-_shape.size(), size_t{1});
+        std::copy(_shape.begin(), _shape.end(), dims.end()-_shape.size());
+        current_shape = dims;
     }
 
     // 步骤3：检查广播是否可行
@@ -862,7 +921,7 @@ Tensor Tensor::broadcast_to(const std::vector<size_t> &shape) const {
 
     // Materialize the source only for data access. Keep the edge to the original view.
     std::optional<Tensor> dense;
-    if (!is_contiguous() || _storage_offset != 0 || _lazy) dense.emplace(contiguous());
+    if (!is_contiguous() || _storage_offset != 0 || _lazy) dense.emplace(contiguousRaw());
     const Tensor& src = dense ? *dense : *this;
 
     Tensor result(ShapeTag{}, shape, _dtype, _device);
@@ -891,19 +950,9 @@ Tensor Tensor::broadcast_to(const std::vector<size_t> &shape) const {
             MPS_markBufferModified(static_cast<void *>(dst_ptr), dst_bytes);
         }
     } else {
-        std::vector<size_t> src_strides(current_shape.size());
-        src_strides.back() = 1;
-        for (int i = static_cast<int>(current_shape.size()) - 2; i >= 0; --i) {
-            src_strides[i] = checked_mul(src_strides[i + 1], current_shape[i + 1],
-                                         "Tensor broadcast_to stride overflow");
-        }
-
-        std::vector<size_t> dst_strides(target_shape.size());
-        dst_strides.back() = 1;
-        for (int i = static_cast<int>(target_shape.size()) - 2; i >= 0; --i) {
-            dst_strides[i] = checked_mul(dst_strides[i + 1], target_shape[i + 1],
-                                         "Tensor broadcast_to stride overflow");
-        }
+        // src is dense. Leading padded axes always use index zero.
+        const auto& src_strides = src.strides();
+        const size_t padding = current_shape.size() - src_strides.size();
 
         size_t elem_size       = dtypeSize(_dtype);
         size_t src_byte_offset = checked_mul(src._storage_offset, elem_size,
@@ -911,7 +960,23 @@ Tensor Tensor::broadcast_to(const std::vector<size_t> &shape) const {
         const char *src_base   = src._storage.data<char>() + src_byte_offset;
         char *dst_base         = result._storage.data<char>();
 
-        for (size_t i = 0; i < dst_numel; ++i) {
+        // Dense suffix repeated along leading singleton axes. Keep owned output and autograd.
+        size_t first = 0;
+        while (first < current_shape.size() && current_shape[first] == 1) ++first;
+        if (_device == DeviceType::kCPU && dst_numel && src_numel &&
+            std::equal(current_shape.begin()+first, current_shape.end(), target_shape.begin()+first)) {
+            const auto bytes = checked_mul(src_numel, elem_size, "broadcast block bytes");
+            for (size_t i=0; i<dst_numel; i+=src_numel)
+                std::memcpy(dst_base+i*elem_size, src_base, bytes);
+        } else if (_device == DeviceType::kCPU && current_shape.size()==2 &&
+                   current_shape[0]==target_shape[0] && current_shape[1]==1 && dst_numel) {
+            for (size_t row=0; row<src_numel; ++row) {
+                auto* dst = dst_base + row*target_shape[1]*elem_size;
+                const auto* value = src_base + row*elem_size;
+                for (size_t col=0; col<target_shape[1]; ++col)
+                    std::memcpy(dst+col*elem_size, value, elem_size);
+            }
+        } else for (size_t i = 0; i < dst_numel; ++i) {
             size_t temp = i;
             size_t src_idx = 0;
             // Decode each coordinate directly, avoiding one heap allocation per output element.
@@ -919,7 +984,7 @@ Tensor Tensor::broadcast_to(const std::vector<size_t> &shape) const {
                 const size_t coordinate = temp % target_shape[j];
                 temp /= target_shape[j];
                 const size_t idx = current_shape[j] == 1 ? 0 : coordinate;
-                const size_t term = checked_mul(idx, src_strides[j],
+                const size_t term = checked_mul(idx, j < padding ? size_t{0} : src_strides[j-padding],
                                                 "Tensor broadcast_to index term overflow");
                 src_idx = checked_add(src_idx, term,
                                       "Tensor broadcast_to index accumulation overflow");
@@ -942,11 +1007,14 @@ Tensor Tensor::broadcast_to(const std::vector<size_t> &shape) const {
     if (AutoGrad::EnableGrad && requires_grad()) {
         auto& arena = Arena::getInstance();
         if (!getRelatedNode()) setRelatedNode(arena.invoke<GradAccumulator>(getWeakPtr()));
-        result.requires_grad(true);
         auto owner = std::make_shared<Tensor>(result);
+        owner->set_requires_grad(true);
+        result.set_requires_grad(true);
+        std::vector<Tensor> saved;
+        saved.emplace_back(*this);
         auto node = arena.invoke<BroadcastNode>(
             std::vector<std::shared_ptr<Node>>{getRelatedNode()},
-            std::vector<Tensor>{*this}, std::weak_ptr<Tensor>(owner));
+            std::move(saved), std::weak_ptr<Tensor>(owner));
         getRelatedNode()->increase();
         result.setRelatedNode(node);
         node->setResultOwner(owner);
@@ -966,7 +1034,8 @@ void Tensor::zero() {
         if (is_contiguous()) {
             for (size_t i = 0; i < count; ++i) fn(i);
         } else {
-            std::vector<size_t> coord(_shape.size(), 0);
+            RankScratch scratch;
+            auto coord = scratch.zeros(_shape.size());
             for (size_t lin = 0; lin < count; ++lin) {
                 size_t off = 0;
                 for (size_t d = 0; d < coord.size(); ++d) off += coord[d] * _strides[d];
@@ -1033,7 +1102,8 @@ void Tensor::ones() {
         if (is_contiguous()) {
             for (size_t i = 0; i < count; ++i) fn(i);
         } else {
-            std::vector<size_t> coord(_shape.size(), 0);
+            RankScratch scratch;
+            auto coord = scratch.zeros(_shape.size());
             for (size_t lin = 0; lin < count; ++lin) {
                 size_t off = 0;
                 for (size_t d = 0; d < coord.size(); ++d) off += coord[d] * _strides[d];
@@ -1079,7 +1149,8 @@ void Tensor::rand() {
         if (is_contiguous()) {
             for (size_t i = 0; i < count; ++i) fn(i);
         } else {
-            std::vector<size_t> coord(_shape.size(), 0);
+            RankScratch scratch;
+            auto coord = scratch.zeros(_shape.size());
             for (size_t lin = 0; lin < count; ++lin) {
                 size_t off = 0;
                 for (size_t d = 0; d < coord.size(); ++d) off += coord[d] * _strides[d];
@@ -1116,7 +1187,6 @@ Tensor Tensor::matmul(const Tensor &other) const {
 Tensor::Tensor()
     : tensor_id_(global_tensor_id++), _storage_offset(0), _device(DeviceType::kCPU),
       _dtype(DType::kFloat) {
-    _autograd_meta._self = std::shared_ptr<Tensor>(this, [](Tensor *) {});
     computeStrides();
 }
 
@@ -1241,8 +1311,9 @@ Tensor Tensor::sum() const {
     if (_shape.empty()) {
         Tensor result = *this;
         if (AutoGrad::EnableGrad && requires_grad()) {
-            result.requires_grad(true);
             auto result_ptr = std::make_shared<Tensor>(result);
+            result_ptr->set_requires_grad(true);
+            result.set_requires_grad(true);
             std::weak_ptr<Tensor> result_weak = result_ptr;
             AutoGrad::registerNode<SumNode>(*this, result_weak);
             if (result_ptr->getRelatedNode()) {
@@ -1259,15 +1330,18 @@ Tensor Tensor::sum() const {
     // （切片 / 转置的结果）会按紧凑布局重算 strides，dot 随后按错误布局读取，
     // 得到静默错乱的结果。reshapeNoGrad 现已显式拒绝非连续输入，故此处需先
     // 物化一份连续副本；仅在非连续时才产生一次 O(numel) 拷贝。
-    const Tensor flat_src = is_contiguous() ? *this : contiguous();
+    std::optional<Tensor> materialized;
+    if (!is_contiguous()) materialized.emplace(contiguousRaw());
+    const Tensor& flat_src = materialized ? *materialized : *this;
     Tensor flat_this = flat_src.reshapeNoGrad({N});
     Tensor ones_1d(ShapeTag{}, {N}, _dtype, _device);
     ones_1d.ones();
     Tensor result = flat_this.dot(ones_1d);  // 前向数值: Σ a_i
 
     if (AutoGrad::EnableGrad && requires_grad()) {
-        result.requires_grad(true);
         auto result_ptr = std::make_shared<Tensor>(result);
+        result_ptr->set_requires_grad(true);
+        result.set_requires_grad(true);
         std::weak_ptr<Tensor> result_weak = result_ptr;
         AutoGrad::registerNode<SumNode>(*this, result_weak);
         if (result_ptr->getRelatedNode()) {
@@ -1654,7 +1728,7 @@ Tensor Tensor::softmax(int dim) const { return AutoGrad::dispatch_softmax(*this,
 // Max操作
 Tensor Tensor::max() const {
     Tensor result(ShapeTag{}, {}, _dtype, _device);
-    const Tensor src = is_contiguous() ? *this : contiguous();
+    const Tensor src = is_contiguous() ? *this : contiguousRaw();
 
     if (_dtype == DType::kFloat) {
         const float *data = src.data_read<float>();
@@ -1698,8 +1772,9 @@ Tensor Tensor::max(int dim, bool keepdim) const {
     if (dim < 0 || dim >= static_cast<int>(_shape.size())) {
         CtorchError::throwException(ErrorPlatform::kGENERAL, ErrorType::DIMENSION, "维度超出范围");
     }
-    const Tensor src = is_contiguous() ? *this : contiguous();
+    const Tensor src = is_contiguous() ? *this : contiguousRaw();
     std::vector<size_t> output_shape;
+    output_shape.reserve(src._shape.size());
     for (size_t i = 0; i < src._shape.size(); ++i) {
         if (i == static_cast<size_t>(dim)) {
             if (keepdim) output_shape.push_back(1);
@@ -1767,7 +1842,7 @@ Tensor Tensor::max(const std::vector<int> &dims, bool keepdim) const {
 // Min操作
 Tensor Tensor::min() const {
     Tensor result(ShapeTag{}, {}, _dtype, _device);
-    const Tensor src = is_contiguous() ? *this : contiguous();
+    const Tensor src = is_contiguous() ? *this : contiguousRaw();
 
     if (_dtype == DType::kFloat) {
         const float *data = src.data_read<float>();
@@ -1811,8 +1886,9 @@ Tensor Tensor::min(int dim, bool keepdim) const {
     if (dim < 0 || dim >= static_cast<int>(_shape.size())) {
         CtorchError::throwException(ErrorPlatform::kGENERAL, ErrorType::DIMENSION, "维度超出范围");
     }
-    const Tensor src = is_contiguous() ? *this : contiguous();
+    const Tensor src = is_contiguous() ? *this : contiguousRaw();
     std::vector<size_t> output_shape;
+    output_shape.reserve(src._shape.size());
     for (size_t i = 0; i < src._shape.size(); ++i) {
         if (i == static_cast<size_t>(dim)) {
             if (keepdim) output_shape.push_back(1);
@@ -1923,9 +1999,12 @@ Tensor Tensor::sum(int dim, bool keepdim) const {
     }
 
     // [R1 Memory Safety Fix]: 物化非连续视图, 杜绝越界读取与零填充错乱
-    const Tensor src = is_contiguous() ? *this : this->contiguous();
+    std::optional<Tensor> materialized;
+    if (!is_contiguous()) materialized.emplace(contiguousRaw());
+    const Tensor& src = materialized ? *materialized : *this;
 
     std::vector<size_t> output_shape;
+    output_shape.reserve(src._shape.size());
     for (size_t i = 0; i < src._shape.size(); ++i) {
         if (i == static_cast<size_t>(dim)) {
             if (keepdim) {
@@ -2006,8 +2085,9 @@ Tensor Tensor::sum(int dim, bool keepdim) const {
 
     // 反向传播: 节点连接到 *this (保留图拓扑), 但记录正确的连续归约步长
     if (AutoGrad::EnableGrad && requires_grad()) {
-        result.requires_grad(true);
         auto result_ptr = std::make_shared<Tensor>(result);
+        result_ptr->set_requires_grad(true);
+        result.set_requires_grad(true);
         std::weak_ptr<Tensor> result_weak = result_ptr;
         AutoGrad::registerNode<DimReduceNode>(*this, result_weak);
         auto related = result_ptr->getRelatedNode();
@@ -2088,8 +2168,9 @@ Tensor Tensor::mean() const {
     if (_shape.empty()) {
         Tensor result = *this;
         if (AutoGrad::EnableGrad && requires_grad()) {
-            result.requires_grad(true);
             auto result_ptr = std::make_shared<Tensor>(result);
+            result_ptr->set_requires_grad(true);
+            result.set_requires_grad(true);
             std::weak_ptr<Tensor> result_weak = result_ptr;
             AutoGrad::registerNode<MeanNode>(*this, result_weak);
             if (result_ptr->getRelatedNode()) {
@@ -2102,15 +2183,18 @@ Tensor Tensor::mean() const {
     const size_t N = numel();
     const float inv_n = 1.0f / static_cast<float>(N);
     // 同 sum()：展平前先连续化，避免对非连续输入按错乱布局读取
-    const Tensor flat_src = is_contiguous() ? *this : contiguous();
+    std::optional<Tensor> materialized;
+    if (!is_contiguous()) materialized.emplace(contiguousRaw());
+    const Tensor& flat_src = materialized ? *materialized : *this;
     Tensor flat_this = flat_src.reshapeNoGrad({N});
     Tensor ones_1d(ShapeTag{}, {N}, _dtype, _device);
     ones_1d.ones();
     Tensor result = flat_this.dot(ones_1d) * inv_n;  // 前向数值: Σ a_i / n
 
     if (AutoGrad::EnableGrad && requires_grad()) {
-        result.requires_grad(true);
         auto result_ptr = std::make_shared<Tensor>(result);
+        result_ptr->set_requires_grad(true);
+        result.set_requires_grad(true);
         std::weak_ptr<Tensor> result_weak = result_ptr;
         AutoGrad::registerNode<MeanNode>(*this, result_weak);
         if (result_ptr->getRelatedNode()) {
@@ -2131,9 +2215,12 @@ Tensor Tensor::mean(int dim, bool keepdim) const {
     }
 
     // [R1 Memory Safety Fix]: 物化非连续视图, 杜绝越界读取与零填充错乱
-    const Tensor src = is_contiguous() ? *this : this->contiguous();
+    std::optional<Tensor> materialized;
+    if (!is_contiguous()) materialized.emplace(contiguousRaw());
+    const Tensor& src = materialized ? *materialized : *this;
 
     std::vector<size_t> output_shape;
+    output_shape.reserve(src._shape.size());
     for (size_t i = 0; i < src._shape.size(); ++i) {
         if (i == static_cast<size_t>(dim)) {
             if (keepdim) output_shape.push_back(1);
@@ -2205,8 +2292,9 @@ Tensor Tensor::mean(int dim, bool keepdim) const {
 
     // 反向传播: 节点连接到 *this (保留图拓扑), 但记录正确的连续归约步长
     if (AutoGrad::EnableGrad && requires_grad()) {
-        result.requires_grad(true);
         auto result_ptr = std::make_shared<Tensor>(result);
+        result_ptr->set_requires_grad(true);
+        result.set_requires_grad(true);
         std::weak_ptr<Tensor> result_weak = result_ptr;
         AutoGrad::registerNode<DimReduceNode>(*this, result_weak);
         auto related = result_ptr->getRelatedNode();
@@ -2281,23 +2369,15 @@ Tensor Tensor::detach() const {
 }
 
 Tensor Tensor::shallow() const {
-    // 浅拷贝：共享 storage（零数据拷贝），保留 requires_grad，但空 grad（避免深拷 W.grad 等大梯度）。
-    Tensor r(ShapeTag{}, _shape, _dtype, _device);
-    r._strides                        = _strides;
-    r._storage_offset                 = _storage_offset;
-    r._storage                        = _storage;   // 共享底层存储
-    r._lazy                            = _lazy;      // LazyBox 闭包也必须随浅拷贝保留
-    r._autograd_meta._requires_grad   = _autograd_meta._requires_grad;
-    r._autograd_meta._grad            = nullptr;    // 不深拷 grad
-    r._autograd_meta._self            = std::shared_ptr<Tensor>(&r, [](Tensor*){});
-    if (r._autograd_meta._requires_grad)
-        r._autograd_meta._node        = createGradAccumulator(r._autograd_meta._self); // 保 autograd 语义
-    return r;
+    // Copy construction already shares storage and creates an independent leaf if needed.
+    return Tensor(*this);
 }
 
 Tensor Tensor::to(DeviceType target_device) const {
     if (_device == target_device) {
-        return *this;
+        Tensor result(*this);
+        connectLayout(result);
+        return result;
     }
     if (!is_contiguous() || _storage_offset != 0 || _lazy) {
         return contiguous().to(target_device);
@@ -2363,7 +2443,7 @@ Tensor Tensor::to(DeviceType target_device) const {
         MPS_markBufferModified(static_cast<void *>(dst), bytes);
     }
 
-    result._autograd_meta._requires_grad = _autograd_meta._requires_grad;
+    connectLayout(result);
     return result;
 }
 

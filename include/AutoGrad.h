@@ -78,12 +78,24 @@ namespace AutoGrad {
 
     void backward(std::shared_ptr<Node> root, bool retainGraph);
 
+    // Attach the real edge directly. Avoid allocating two temporary leaf
+    // accumulators for the output and its lifetime owner.
+    inline void finishDispatch(Tensor& result, std::shared_ptr<Tensor> owner) {
+        if (auto node = owner->getRelatedNode()) {
+            result.set_requires_grad(true);
+            result.setRelatedNode(node);
+            node->setResultOwner(std::move(owner));
+        } else {
+            result.requires_grad(true);
+        }
+    }
+
     inline Tensor dispatch(const Tensor& a, const Tensor& b, op op_type) {
         Tensor result = CtorchScheduler::getInstance().dispatch(a, b, op_type);
 
         if (EnableGrad && (a.requires_grad() || b.requires_grad())) {
-            result.requires_grad(true);
             auto result_ptr = std::make_shared<Tensor>(result);
+            result_ptr->set_requires_grad(true);
             std::weak_ptr<Tensor> result_weak = result_ptr;
             switch (op_type) {
             case op::Add:
@@ -107,10 +119,7 @@ namespace AutoGrad {
             default:
                 break;
             }
-            if (result_ptr->getRelatedNode()) {
-                result.setRelatedNode(result_ptr->getRelatedNode());
-                result_ptr->getRelatedNode()->setResultOwner(result_ptr);
-            }
+            finishDispatch(result, std::move(result_ptr));
         }
 
         return result;
@@ -121,8 +130,8 @@ namespace AutoGrad {
         Tensor result = CtorchScheduler::getInstance().dispatch<OpType>(a, b);
 
         if (EnableGrad && (a.requires_grad() || b.requires_grad())) {
-            result.requires_grad(true);
             auto result_ptr = std::make_shared<Tensor>(result);
+            result_ptr->set_requires_grad(true);
             std::weak_ptr<Tensor> result_weak = result_ptr;
             if constexpr (OpType == op::Add) {
                 registerNode<AddNode>(a, b, result_weak);
@@ -149,10 +158,7 @@ namespace AutoGrad {
             } else if constexpr (OpType == op::MAE) {
                 registerNode<MAENode>(a, b, result_weak);
             }
-            if (result_ptr->getRelatedNode()) {
-                result.setRelatedNode(result_ptr->getRelatedNode());
-                result_ptr->getRelatedNode()->setResultOwner(result_ptr);
-            }
+            finishDispatch(result, std::move(result_ptr));
         }
 
         return result;
@@ -162,8 +168,8 @@ namespace AutoGrad {
         Tensor result = CtorchScheduler::getInstance().dispatch(a, op_type);
 
         if (EnableGrad && a.requires_grad()) {
-            result.requires_grad(true);
             auto result_ptr = std::make_shared<Tensor>(result);
+            result_ptr->set_requires_grad(true);
             std::weak_ptr<Tensor> result_weak = result_ptr;
             switch (op_type) {
                 case op::Neg:
@@ -196,10 +202,7 @@ namespace AutoGrad {
             default:
                 break;
             }
-            if (result_ptr->getRelatedNode()) {
-                result.setRelatedNode(result_ptr->getRelatedNode());
-                result_ptr->getRelatedNode()->setResultOwner(result_ptr);
-            }
+            finishDispatch(result, std::move(result_ptr));
         }
 
         return result;
@@ -210,8 +213,8 @@ namespace AutoGrad {
         Tensor result = CtorchScheduler::getInstance().dispatch<OpType>(a);
 
         if (EnableGrad && a.requires_grad()) {
-            result.requires_grad(true);
             auto result_ptr = std::make_shared<Tensor>(result);
+            result_ptr->set_requires_grad(true);
             std::weak_ptr<Tensor> result_weak = result_ptr;
             if constexpr (OpType == op::Neg) {
                 registerNode<NegNode>(a, result_weak);
@@ -240,10 +243,7 @@ namespace AutoGrad {
             } else if constexpr (OpType == op::Sqrt) {  // 2026/9/17 新增
                 registerNode<SqrtNode>(a, result_weak);
             }
-            if (result_ptr->getRelatedNode()) {
-                result.setRelatedNode(result_ptr->getRelatedNode());
-                result_ptr->getRelatedNode()->setResultOwner(result_ptr);
-            }
+            finishDispatch(result, std::move(result_ptr));
         }
 
         return result;

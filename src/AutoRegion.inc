@@ -406,9 +406,9 @@ static std::optional<Tensor> capture(op kind,const Tensor& a,const Tensor* b=nul
     }
     auto p=std::make_shared<Plan>();
     if(prefix)*p=*prefix;
-    else p->inputs.push_back(std::make_shared<Tensor>(a.clone()));
+    else p->inputs.push_back(std::make_shared<Tensor>(a.detach()));
     if(b) {
-        Tensor rhs=b->clone();
+        Tensor rhs=b->detach();
         if(kind==op::Add && shape.size()==2 && rhs.shape()==shape && shape[0]>1) {
             // Only compress exactly identical rows, including signed zeros.
             auto* data=rhs.data_read<float>();

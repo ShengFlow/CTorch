@@ -28,6 +28,24 @@ std::vector<GradPack> GradAccumulator::backward(const std::vector<Tensor>& downS
     }
 
     if (auto tensor = _tensor.lock()) {
+        if (tensor->device() == DeviceType::kCPU && tensor->dtype() == DType::kDouble) {
+            // grad_ptr() and the vector loop below are float-only. Keep an owned
+            // double buffer even when several leaves receive the same incoming pack.
+            auto total = tensor->grad().clone();
+            for (const auto& grad : downStreamGrads) {
+                if (!grad.numel()) continue;
+                if (grad.numel() != total.numel() || grad.device() != DeviceType::kCPU)
+                    throw std::invalid_argument("float64 leaf gradient size/device mismatch");
+                Tensor dense = grad.contiguous();
+                if (dense.dtype() != DType::kDouble) dense = dense.to(DType::kDouble);
+                auto* dst = total.data_write<double>();
+                const auto* src = dense.data_read<double>();
+                const auto count = total.numel();
+                for (size_t j=0; j<count; ++j) dst[j] += src[j];
+            }
+            tensor->setGrad(std::make_shared<Tensor>(std::move(total)));
+            return {};
+        }
         if (tensor->device() == DeviceType::kMPS) {
 #ifdef __APPLE__
             MPS_flush_wait(true);

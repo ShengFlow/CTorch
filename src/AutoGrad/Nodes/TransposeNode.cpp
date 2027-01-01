@@ -23,12 +23,10 @@ std::vector<GradPack> TransposeNode::backward(const std::vector<Tensor>& downStr
     //
     // 这里必须用 transposeNoGrad（纯元数据视图，不注册节点）——若在反向过程中
     // 走 transpose() 会再次建图，导致每次 backward 都往图上接一段，图逐轮膨胀。
-    Tensor grad = downStreamGrads[0].transposeNoGrad(_dim0, _dim1);
+    // Downstream consumers of this pack (including GradBucket addition) can read
+    // the buffer linearly. Convert the inverse permutation to logical row order.
+    Tensor grad = downStreamGrads[0].transposeNoGrad(_dim0, _dim1).contiguous();
 
-    ret.push_back(GradPack{
-        _upStreamNodes[0],
-        std::vector({grad}),
-        0
-    });
+    ret.push_back(GradPack::single(_upStreamNodes[0], std::move(grad), 0));
     return ret;
 }

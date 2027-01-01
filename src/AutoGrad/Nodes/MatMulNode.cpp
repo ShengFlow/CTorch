@@ -24,6 +24,7 @@ MatMulNode::MatMulNode(std::vector<std::shared_ptr<Node>>&& upStreamNodes, std::
 
 std::vector<GradPack> MatMulNode::backward(const std::vector<Tensor>& downStreamGrads) {
     std::vector<GradPack> ret;
+    ret.reserve(2);
 
     // 对于矩阵乘法，导数是：
     // 对于第一个输入，导数是 downStreamGrads[0] * other^T
@@ -40,22 +41,24 @@ std::vector<GradPack> MatMulNode::backward(const std::vector<Tensor>& downStream
 
     const Tensor& A = _inputs[0]; // 第一个输入
     const Tensor& B = _inputs[1]; // 第二个输入
-    Tensor grad = downStreamGrads[0]; // 下游梯度
+    const Tensor& incoming = downStreamGrads[0];
+    Tensor expanded; // 下游梯度
 
     // 若 grad 是标量（root 的初始 grad），先广播到与输出同形再继续 matmul。
     // 这避免了 0D 张量进入 MatMul kernel（kernel 仅支持 ≥2D）。
-    if (grad.dim() == 0) {
+    if (incoming.dim() == 0) {
         const auto& result_shape = getResultShape();
         if (!result_shape.empty()) {
-            Tensor broadcasted(ShapeTag{}, result_shape, grad.dtype(), grad.device());
-            const float scalar = grad.item<float>();
+            Tensor broadcasted(ShapeTag{}, result_shape, incoming.dtype(), incoming.device());
+            const float scalar = incoming.item<float>();
             const size_t total = broadcasted.numel();
             float* p = broadcasted.data_write<float>();
             for (size_t i = 0; i < total; ++i) p[i] = scalar;
-            grad = broadcasted;
+            expanded = std::move(broadcasted);
         }
     }
 
+    const auto& grad = incoming.dim() == 0 && !getResultShape().empty() ? expanded : incoming;
     // 计算第一个输入的梯度：grad * B^T
     Tensor grad_A = grad.matmul(B.transpose(0, 1));
 
@@ -63,17 +66,9 @@ std::vector<GradPack> MatMulNode::backward(const std::vector<Tensor>& downStream
     Tensor grad_B = A.transpose(0, 1).matmul(grad);
 
     // 添加到返回值
-    ret.push_back(GradPack{
-        _upStreamNodes[0],
-        std::vector({grad_A}),
-        0
-    });
+    ret.push_back(GradPack::single(_upStreamNodes[0], std::move(grad_A), 0));
 
-    ret.push_back(GradPack{
-        _upStreamNodes[1],
-        std::vector({grad_B}),
-        1
-    });
+    ret.push_back(GradPack::single(_upStreamNodes[1], std::move(grad_B), 1));
 
     return ret;
 }

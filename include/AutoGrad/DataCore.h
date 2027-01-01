@@ -40,11 +40,12 @@ class DataCore {
         }
         upStreamNodes.push_back(input.getRelatedNode());
 
-        std::vector<Tensor> inputs = {input};
+        std::vector<Tensor> inputs;
+        inputs.emplace_back(input);
 
         const auto node = arena.invoke<T>(std::move(upStreamNodes), std::move(inputs), result);
-        if (result.lock()) {
-            result.lock()->setRelatedNode(node);
+        if (auto owner = result.lock()) {
+            owner->setRelatedNode(node);
             auto& nodeRef = *node;
             for (auto& upStream : nodeRef.getUpStreamNodes()) {
                 if (upStream != nullptr) {
@@ -92,11 +93,15 @@ class DataCore {
                 upStreamNodes.push_back(nullptr);
             }
 
-            std::vector<Tensor> inputs = {a, b};
+            // An initializer_list copies both tensors twice, including their leaf state.
+            std::vector<Tensor> inputs;
+            inputs.reserve(2);
+            inputs.emplace_back(a);
+            inputs.emplace_back(b);
 
             const auto node = arena.invoke<T>(std::move(upStreamNodes), std::move(inputs), result);
-            if (result.lock()) {
-                result.lock()->setRelatedNode(node);
+            if (auto owner = result.lock()) {
+                owner->setRelatedNode(node);
                 auto& nodeRef = *node;
                 for (auto& upStream : nodeRef.getUpStreamNodes()) {
                     if (upStream != nullptr) {

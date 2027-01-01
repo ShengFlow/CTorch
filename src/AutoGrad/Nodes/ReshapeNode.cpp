@@ -31,6 +31,6 @@ std::vector<GradPack> ReshapeNode::backward(const std::vector<Tensor>& downStrea
     // 导致每次 backward 都往图上接一段，图逐轮膨胀。
     Tensor grad_input = grad.reshapeNoGrad(_input_shape);
 
-    ret.push_back(GradPack{_upStreamNodes[0], std::vector({grad_input}), 0});
+    ret.push_back(GradPack::single(_upStreamNodes[0], std::move(grad_input), 0));
     return ret;
 }

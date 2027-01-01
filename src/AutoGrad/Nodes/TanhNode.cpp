@@ -21,21 +21,13 @@ std::vector<GradPack> TanhNode::backward(const std::vector<Tensor>& downStreamGr
 
     auto result = getResult();
     if (result) {
-        Tensor y = *result;
+        const Tensor& y = *result;
         Tensor grad = (1 - y * y) * downStreamGrads[0];
-        ret.push_back(GradPack{
-            _upStreamNodes[0],
-            std::vector({grad}),
-            0
-        });
+        ret.push_back(GradPack::single(_upStreamNodes[0], std::move(grad), 0));
     } else {
         Tensor tanh_input = _inputs[0].tanh();
         Tensor grad = (1 - tanh_input * tanh_input) * downStreamGrads[0];
-        ret.push_back(GradPack{
-            _upStreamNodes[0],
-            std::vector({grad}),
-            0
-        });
+        ret.push_back(GradPack::single(_upStreamNodes[0], std::move(grad), 0));
     }
     
     return ret;

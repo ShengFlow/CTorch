@@ -16,7 +16,9 @@
 #include "AutoGrad/Nodes/GradAccumulator.h"
 #include "CtorchScheduler.h"
 #include "C3/Graph.h"
+#ifdef CT_ENABLE_MLIR
 #include "C3/JITCache.h"
+#endif
 #include "C3/C3BackwardCapture.h"
 #include "kernels/kernels.h"
 #include "ThreadPool.h"
@@ -631,7 +633,9 @@ TEST(C3GraphSerialization, AttributeAndDTypeKeyDifferentiation) {
     g_red1.addNode(SumReduceNode{desc_float, 1, false}, {in1}, TensorDesc::fromShape({4}, DType::kFloat));
 
     EXPECT_NE(g_red0.toString(), g_red1.toString());
+#ifdef CT_ENABLE_MLIR
     EXPECT_NE(JITCache::makeKey(g_red0.toString(), 2), JITCache::makeKey(g_red1.toString(), 2));
+#endif
 
     // 2. SumReduce(keepdim=false) vs SumReduce(keepdim=true)
     Graph g_keep_f, g_keep_t;
@@ -641,7 +645,9 @@ TEST(C3GraphSerialization, AttributeAndDTypeKeyDifferentiation) {
     g_keep_t.addNode(SumReduceNode{desc_float, 1, true}, {in_kt}, TensorDesc::fromShape({4, 1}, DType::kFloat));
 
     EXPECT_NE(g_keep_f.toString(), g_keep_t.toString());
+#ifdef CT_ENABLE_MLIR
     EXPECT_NE(JITCache::makeKey(g_keep_f.toString(), 2), JITCache::makeKey(g_keep_t.toString(), 2));
+#endif
 
     // 3. Softmax(axis=0) vs Softmax(axis=1)
     Graph g_sm0, g_sm1;
@@ -651,7 +657,9 @@ TEST(C3GraphSerialization, AttributeAndDTypeKeyDifferentiation) {
     g_sm1.addNode(ct::c3::SoftmaxNode{desc_float, 1}, {in_sm1}, desc_float);
 
     EXPECT_NE(g_sm0.toString(), g_sm1.toString());
+#ifdef CT_ENABLE_MLIR
     EXPECT_NE(JITCache::makeKey(g_sm0.toString(), 2), JITCache::makeKey(g_sm1.toString(), 2));
+#endif
 
     // 4. Transpose(0, 1) vs Transpose(1, 2)
     auto desc_3d = TensorDesc::fromShape({2, 3, 4}, DType::kFloat);
@@ -662,7 +670,9 @@ TEST(C3GraphSerialization, AttributeAndDTypeKeyDifferentiation) {
     g_tr12.addNode(ct::c3::TransposeNode{desc_3d, 1, 2}, {in_tr12}, TensorDesc::fromShape({2, 4, 3}, DType::kFloat));
 
     EXPECT_NE(g_tr01.toString(), g_tr12.toString());
+#ifdef CT_ENABLE_MLIR
     EXPECT_NE(JITCache::makeKey(g_tr01.toString(), 2), JITCache::makeKey(g_tr12.toString(), 2));
+#endif
 
     // 5. DType Float vs Double on identical topology
     Graph g_fl, g_db;
@@ -672,7 +682,9 @@ TEST(C3GraphSerialization, AttributeAndDTypeKeyDifferentiation) {
     g_db.addNode(ct::c3::NegNode{desc_double}, {in_db}, desc_double);
 
     EXPECT_NE(g_fl.toString(), g_db.toString());
+#ifdef CT_ENABLE_MLIR
     EXPECT_NE(JITCache::makeKey(g_fl.toString(), 2), JITCache::makeKey(g_db.toString(), 2));
+#endif
 }
 
 // ======================= P1 回归测试套件 =======================

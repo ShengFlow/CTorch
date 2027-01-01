@@ -26,6 +26,102 @@
 #include "../../src/kernels/kernels.h"
 #endif
 
+namespace {
+// Only graph metadata belongs in this index. Entries own gradients until consumed.
+struct BackwardContext {
+    struct Slot {
+        Node* key;
+        std::vector<Tensor> grads;
+    };
+    std::vector<Slot> slots;
+    std::vector<size_t> index;  // 0 means empty, otherwise slot number + 1
+    std::vector<size_t> ready;
+    size_t head = 0;
+    bool busy = false;
+
+    size_t position(Node* key) const {
+        size_t i = (reinterpret_cast<uintptr_t>(key) >> 4) * size_t(2654435761u);
+        i ^= i >> 13;
+        i &= index.size()-1;
+        while (index[i] && slots[index[i]-1].key != key)
+            i = (i+1) & (index.size()-1);
+        return i;
+    }
+    size_t intern(Node* key) {
+        if (index.empty() || slots.size()*2 >= index.size()) {
+            index.assign(index.empty()?64:index.size()*2,0);
+            for (size_t j=0;j<slots.size();++j) index[position(slots[j].key)] = j+1;
+        }
+        auto pos = position(key);
+        if (!index[pos]) {
+            slots.push_back({key,{}});
+            index[pos] = slots.size();
+        }
+        return index[pos]-1;
+    }
+    void prepare(Node* root, bool reset) {
+        intern(root);
+        // Root keeps the entire DAG alive through execution. Count each edge
+        // (including repeated operands), visiting each distinct node once.
+        for (size_t i=0;i<slots.size();++i) {
+            Node* n=slots[i].key;
+            if (reset) n->setCount(0);
+            for (const auto& up:n->getUpStreamNodes()) if(up) intern(up.get());
+        }
+        if (reset) for (auto& slot:slots)
+            for (const auto& up:slot.key->getUpStreamNodes())
+                if(up) up->setCount(up->getCount()+1);
+        ready.push_back(0);
+    }
+    void add(GradPack& pack) {
+        if (!pack._targetNode) return;
+        auto id=index[position(pack._targetNode.get())];
+        if (!id) throw std::logic_error("gradient target outside active graph");
+        auto& dst=slots[id-1].grads;
+        if (dst.empty()) dst=std::move(pack._grad);
+        else for (size_t i=0;i<pack._grad.size();++i) {
+            if (i==dst.size()) dst.push_back(std::move(pack._grad[i]));
+            else if (dst[i].numel()) dst[i]=dst[i]+pack._grad[i];
+            else dst[i]=std::move(pack._grad[i]);
+        }
+        if (pack._targetNode->decrease()) ready.push_back(id-1);
+    }
+    void release() {
+        // Drop every Tensor and graph reference, also on exceptions.
+        slots.clear();
+        ready.clear();
+        head=0;
+        if (index.size()>8192) {
+            decltype(index){}.swap(index);
+            decltype(slots){}.swap(slots);
+            decltype(ready){}.swap(ready);
+        } else std::fill(index.begin(),index.end(),0);
+        busy=false;
+    }
+};
+
+struct ContextLease {
+    BackwardContext nested;
+    BackwardContext& ctx;
+    explicit ContextLease(BackwardContext& cache):ctx(cache.busy?nested:cache) {ctx.busy=true;}
+    ~ContextLease(){ctx.release();}
+};
+#ifndef CT_DISABLE_C3
+// MIMO capture has process-global per-call state. Only one invocation may
+// access that state. Other independent graphs execute their eager VJPs.
+struct CaptureLease {
+    inline static std::atomic_flag occupied=ATOMIC_FLAG_INIT;
+    bool owner=!occupied.test_and_set(std::memory_order_acquire);
+    ~CaptureLease(){
+        if(owner){
+            ct::c3::C3BackwardCapture::getInstance().clearCallScopedState();
+            occupied.clear(std::memory_order_release);
+        }
+    }
+};
+#endif
+}
+
 GradBucket &GradBucket::getInstance() {
     static GradBucket instance;
     return instance;
@@ -221,8 +317,17 @@ void ComputeCore::backward(std::shared_ptr<Node> root, bool retainGraph) {
         }
     };
 
-    GradBucket &bucket = GradBucket::getInstance();
-    bucket.clear();
+    static thread_local BackwardContext cache;
+    ContextLease lease(cache);
+    auto& ctx=lease.ctx;
+#ifndef CT_DISABLE_C3
+    CaptureLease capture;
+#endif
+    static const bool reset=[]{
+        auto* e=std::getenv("CT_DISABLE_ACTIVE_RESET");
+        return !(e && std::string(e)=="1");
+    }();
+    ctx.prepare(root.get(),reset);
 
     const std::vector<size_t>& root_shape = root->getResultShape();
     auto root_result = root->getResult();
@@ -230,86 +335,19 @@ void ComputeCore::backward(std::shared_ptr<Node> root, bool retainGraph) {
     
     if (root_shape.empty() || (root_shape.size() == 1 && root_shape[0] == 1)) {
         Tensor grad_tensor(1.0f, root_device);
-        GradPack primary = {root, std::vector({grad_tensor}), -1};
-        bucket.add(std::vector({std::move(primary)}));
+        ctx.slots[0].grads.emplace_back(std::move(grad_tensor));
     } else {
         Tensor cpu_tensor(ShapeTag{}, root_shape, DType::kFloat, DeviceType::kCPU, false);
         float* p = cpu_tensor.data_write<float>();
         std::fill(p, p + cpu_tensor.numel(), 1.0f);
         Tensor grad_tensor = cpu_tensor.to(root_device);
-        GradPack primary = {root, std::vector({grad_tensor}), -1};
-        CTORCH_TRACE(ErrorPlatform::kAutoDiff, "ComputeCore::backward - grad_tensor dim: " + std::to_string(grad_tensor.dim()));
-        CTORCH_TRACE(ErrorPlatform::kAutoDiff, "ComputeCore::backward - Adding primary grad pack");
-        bucket.add(std::vector({std::move(primary)}));
+        ctx.slots[0].grads.emplace_back(std::move(grad_tensor));
     }
 
-    CTORCH_TRACE(ErrorPlatform::kAutoDiff, "ComputeCore::backward - Adding root to ready nodes");
-    // [Fix 2026-09-06 苏璃珞] 依赖计数只计从 root 反向可达的活跃子图。
-    // 根因: 图里存在"死分支"时(如 sum-loss 训练里仍构造了无关的 CE 头 MatMul),
-    // 死节点注册时对上游 increase() 使活跃节点的 _count(下游完成倒计时)永远多 1,
-    // 死节点永不处理 → 活跃节点永远不 ready → 所有叶子梯度静默为 null。
-    // 修复: 从 root 反向 DFS 得活跃子图, 按"活跃下游数"重算每个节点的 _count,
-    // 排除死分支的 increase。无死分支时重算结果与注册时一致, 行为不变。
-    {
-        // [perf 诊断] env CT_DISABLE_ACTIVE_RESET=1 关闭活跃子图重算, 用于 A/B 测 DFS 开销
-        static const bool active_reset_enabled = [] {
-            const char* e = std::getenv("CT_DISABLE_ACTIVE_RESET");
-            return !(e && std::string(e) == "1");
-        }();
-        if (active_reset_enabled) {
-        // [Fix 2026-09-17] 递归 DFS 改为显式栈迭代。
-        //
-        // 原实现用 std::function 递归遍历，递归深度等于图的**最长链长度**。
-        // 训练常见的宽而浅图（MNIST/FFN，深度十余层）毫无问题，但深链图会耗尽
-        // 线程栈：可微仿真（一条轨迹每步展开数十个算子）构造的图动辄上万层，
-        // 实测 10 万层稳定 SIGSEGV（8 MB 主线程栈，每帧约百字节）。
-        // 迭代版与递归版收集同一个可达集合，仅遍历顺序不同 —— 此处只用来统计
-        // 节点集合，顺序不影响结果。
-        std::unordered_set<Node*> active;
-        active.reserve(1024);
-        std::vector<Node*> pending;
-        pending.reserve(1024);
-        pending.push_back(root.get());
-        while (!pending.empty()) {
-            Node* n = pending.back();
-            pending.pop_back();
-            if (!n || active.count(n) != 0) {
-                continue;
-            }
-            active.insert(n);
-            for (const auto& up : n->getUpStreamNodes()) {
-                if (up) pending.push_back(up.get());
-            }
-        }
-        for (Node* n : active) n->setCount(0);
-        for (Node* n : active) {
-            for (const auto& up : n->getUpStreamNodes()) {
-                if (up && active.count(up.get())) {
-                    up->setCount(up->getCount() + 1);
-                }
-            }
-        }
-        }
-    }
-    addReadyNode(root);
-
-    CTORCH_TRACE(ErrorPlatform::kAutoDiff, "ComputeCore::backward - Processing ready nodes");
-    while (true) {
-        std::shared_ptr<Node> node;
-        { BwSegGuard _g(BwSeg::POP); node = tryPopReadyNode(); }
-        if (!node) {
-            if (!bucket.empty()) {
-                CTORCH_TRACE(ErrorPlatform::kAutoDiff, "ComputeCore::backward - Grad bucket not empty but no ready nodes");
-            }
-            break;
-        }
-
-        CTORCH_TRACE(ErrorPlatform::kAutoDiff, "ComputeCore::backward - Processing node");
-
-        std::vector<Tensor> grads;
-        { BwSegGuard _g(BwSeg::GET); bool ok = bucket.tryGetGrad(node, grads); if (!ok) { continue; } }
-
-        CTORCH_TRACE(ErrorPlatform::kAutoDiff, "ComputeCore::backward - Processing node backward");
+    while (ctx.head<ctx.ready.size()) {
+        auto& slot=ctx.slots[ctx.ready[ctx.head++]];
+        Node* node=slot.key;
+        auto grads=std::move(slot.grads);
 
         // ===== C3 backward fusion 接线 (5d follow-up 完成, 2026-08-11) =====
         // 尝试用 C3 JIT 编译的反向 kernel 计算梯度;未命中/形状不匹配/禁用时回退 eager。
@@ -321,10 +359,10 @@ void ComputeCore::backward(std::shared_ptr<Node> root, bool retainGraph) {
         // Keep tiny CPU gradients on the existing node path. Explicit policy overrides win.
         static const bool smallFallback = !std::getenv("C3_BACKWARD_MIN_NUMEL") &&
             !std::getenv("C3_AUTO_REGION_OFF");
-        if (grads.size() == 1 && !node->getInputs().empty() &&
+        if (capture.owner && grads.size() == 1 && !node->getInputs().empty() &&
             !(smallFallback && grads[0].device()==DeviceType::kCPU && grads[0].numel()<=1024)) {
             const auto& fwd_inputs = node->getInputs();
-            auto upstream = node->getUpStreamNodes();
+            const auto& upstream = node->getUpStreamNodes();
             if (upstream.size() == fwd_inputs.size()) {
                 // 记录反向节点序列（累积频次触发反向融合异步编译）。
                 // 内部仅登记 supportsNodeType 的 element-wise 节点；多输入节点安全跳过。
@@ -337,7 +375,7 @@ void ComputeCore::backward(std::shared_ptr<Node> root, bool retainGraph) {
                 std::optional<std::vector<Tensor>> c3_result_box;
             { BwSegGuard _g(BwSeg::MIMO);
               c3_result_box = ct::c3::C3BackwardCapture::getInstance().tryExecuteBackward(
-                    node.get(), grads[0], fwd_inputs);
+                    node, grads[0], fwd_inputs);
             }
             if (c3_result_box.has_value() && c3_result_box->size() == fwd_inputs.size()) {
                     bool shape_ok = true;
@@ -395,47 +433,34 @@ void ComputeCore::backward(std::shared_ptr<Node> root, bool retainGraph) {
             }
         }
 
-        if (!result.empty()) {
-            CTORCH_TRACE(ErrorPlatform::kAutoDiff, "ComputeCore::backward - Adding " + std::to_string(result.size()) + " grad packs");
-
-            std::vector<std::shared_ptr<Node>> ready_nodes;
-            { BwSegGuard _g(BwSeg::DEC);
-              for (const auto &pack : result) {
-                if (pack._targetNode && pack._targetNode->decrease()) {
-                    ready_nodes.push_back(pack._targetNode);
-                }
-              }
-            }
-
-            { BwSegGuard _g(BwSeg::ADD); bucket.add(std::move(result)); }
-
-            for (const auto &node : ready_nodes) {
-                CTORCH_TRACE(ErrorPlatform::kAutoDiff, "ComputeCore::backward - Adding upstream node to ready queue");
-                { BwSegGuard _g(BwSeg::PUSH); addReadyNode(node); }
-            }
-        }
-
-        if (!retainGraph) {
-            bucket.remove(node);
-        }
+        BwSegGuard timer(BwSeg::ADD);
+        for(auto& pack:result) ctx.add(pack);
     }
 
-    CTORCH_TRACE(ErrorPlatform::kAutoDiff, "ComputeCore::backward - Done processing ready nodes");
-    
-    if (retainGraph) {
-        std::unordered_set<Node *> restored;
-        { BwSegGuard _g(BwSeg::CLEAR); root->restoreGraph(root, restored); }
-    } else {
-        std::unordered_set<Node *> cleared;
-        { BwSegGuard _g(BwSeg::CLEAR); root->clearGraph(root, cleared); }
-        root.reset();
+    {
+        BwSegGuard timer(BwSeg::CLEAR);
+        if (retainGraph) {
+            for (auto& slot : ctx.slots) slot.key->restore();
+        } else if (reset && ctx.ready.size() == ctx.slots.size()) {
+            // Every reachable node ran. Each dependency entered the FIFO only
+            // after all consumers emitted a gradient. Reverse order keeps every
+            // unprocessed node reachable from root, even for shared branches.
+            for (auto it = ctx.ready.rbegin(); it != ctx.ready.rend(); ++it) {
+                Node* n = ctx.slots[*it].key;
+                n->clearResultOwner();
+                n->setCleared(true);
+                auto result = n->_result.lock();
+                n->_upStreamNodes.clear();
+                n->_inputs.clear();
+                if (result) result->detach_autograd();
+            }
+        } else {
+            // Custom nodes may not propagate every edge. Keep the owning walk.
+            std::unordered_set<Node*> cleared;
+            root->clearGraph(root, cleared);
+        }
     }
-
-#ifndef CT_DISABLE_C3
-    // [优化 2026-08-16] 每次反向传播结束时，清空未消费的反向融合结果与 miss 标记。
-    // 防止随着训练批次（Batch）演进，节点地址重用时误匹配到 Stale Tensor 或悬垂指针导致 SIGSEGV/UAF 崩溃。
-    ct::c3::C3BackwardCapture::getInstance().clearCallScopedState();
-#endif
+    if (!retainGraph) root.reset();
 
     // EnableGrad 由 eg_guard 析构恢复(RAII, §4.95 P2)
 

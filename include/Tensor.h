@@ -233,12 +233,24 @@ class Tensor {
     //
 
   private:
-    // 统一初始化 autograd 弱引用锚点。
-    // 值类型 Tensor 无法用 std::enable_shared_from_this（须真正由 shared_ptr 管理才可 shared_from_this），
-    // 故用 noop-deleter shared_ptr 提供 getWeakPtr() 的弱引用定位，不持有其生存期。所有构造器统一走此入口。
-    void initAutogradSelf() {
-        _autograd_meta._self = std::shared_ptr<Tensor>(this, [](Tensor* /*noop del*/) {});
+    // A non-owning anchor is needed only for a weak observer or a leaf accumulator.
+    // Concurrent readers may request the first anchor on the same immutable Tensor.
+    std::shared_ptr<Tensor> autogradSelf() const {
+        auto& slot = _autograd_meta._self;
+        auto old = std::atomic_load(&slot);
+        if (old) return old;
+        std::shared_ptr<Tensor> fresh(const_cast<Tensor*>(this), [](Tensor*) {});
+        if (std::atomic_compare_exchange_strong(&slot, &old, fresh)) return fresh;
+        return old;
     }
+    void resetAutogradSelf() {
+        // A moved control block still points to the source object's address.
+        _autograd_meta._self.reset();
+        if (_autograd_meta._node)
+            rebindAutogradNode(_autograd_meta._node, autogradSelf());
+    }
+    Tensor contiguousRaw() const;
+    void connectLayout(Tensor& result) const;
 
   public:
     // ======================= 构造和析构 =======================
@@ -256,7 +268,6 @@ class Tensor {
         : tensor_id_(global_tensor_id++),
           _storage_offset(0), _device(DeviceType::kCPU), _dtype(DType::kFloat) {
         _shape = {};
-        initAutogradSelf();
 #ifdef CTORCH_DEBUG
         std::ostringstream oss;
         oss << ">>> Tensor标量构造, ID: " << tensor_id_ << ", 值: " << value;
@@ -289,7 +300,6 @@ class Tensor {
         : tensor_id_(global_tensor_id++),
           _storage_offset(0), _device(device), _dtype(DType::kFloat) {
         _shape = {1};
-        initAutogradSelf();
 #ifdef CTORCH_DEBUG
         std::ostringstream oss;
         oss << ">>> Tensor标量构造, ID: " << tensor_id_ << ", 值: " << value << ", 设备: " << static_cast<int>(device);
@@ -320,7 +330,6 @@ class Tensor {
     Tensor(std::initializer_list<float> values)
         : tensor_id_(global_tensor_id++),
           _storage_offset(0), _device(DeviceType::kCPU), _dtype(DType::kFloat) {
-        initAutogradSelf();
         _autograd_meta._node.reset();
         _shape = {values.size()};
         computeStrides();
@@ -330,7 +339,6 @@ class Tensor {
     Tensor(std::initializer_list<float> values, DeviceType device)
         : tensor_id_(global_tensor_id++),
           _storage_offset(0), _device(device), _dtype(DType::kFloat) {
-        initAutogradSelf();
         _autograd_meta._node.reset();
         _shape = {values.size()};
         computeStrides();
@@ -349,7 +357,6 @@ class Tensor {
            DeviceType device = DeviceType::kCPU, bool zero_init = true)
         : tensor_id_(global_tensor_id++),
           _storage_offset(0), _device(device), _dtype(dtype) {
-        initAutogradSelf();
         _autograd_meta._node.reset();
         _shape = shape;
         computeStrides();
@@ -367,7 +374,6 @@ class Tensor {
            DType dtype = DType::kFloat, DeviceType device = DeviceType::kCPU)
         : tensor_id_(global_tensor_id++),
           _storage_offset(0), _device(device), _dtype(dtype) {
-        initAutogradSelf();
         _autograd_meta._node.reset();
         _shape = shape;
         computeStrides();
@@ -385,7 +391,6 @@ class Tensor {
            bool zero_init = true)
         : tensor_id_(global_tensor_id++),
           _storage_offset(0), _device(device), _dtype(dtype) {
-        initAutogradSelf();
         _autograd_meta._node.reset();
         _shape = {size};
         computeStrides();
@@ -407,11 +412,10 @@ class Tensor {
           _storage(other._storage),
           _lazy(other._lazy),
           _shape(other._shape) {
-        initAutogradSelf();
         _autograd_meta._requires_grad = other._autograd_meta._requires_grad;
         _autograd_meta._grad = nullptr;  // 现代语义：copy/assign 不深拷 grad（独立张量各自按需累积）
         if (_autograd_meta._requires_grad) {
-            _autograd_meta._node = createGradAccumulator(_autograd_meta._self);
+            _autograd_meta._node = createGradAccumulator(autogradSelf());
         }
 #ifdef CTORCH_DEBUG
         std::ostringstream oss;
@@ -440,9 +444,9 @@ class Tensor {
             _autograd_meta._requires_grad    = other._autograd_meta._requires_grad;
             _autograd_meta._node.reset();
             _autograd_meta._grad = nullptr;  // 现代语义：copy/assign 不深拷 grad（独立张量各自按需累积）
-            initAutogradSelf();
+            _autograd_meta._self.reset();
             if (_autograd_meta._requires_grad) {
-                _autograd_meta._node = createGradAccumulator(_autograd_meta._self);
+                _autograd_meta._node = createGradAccumulator(autogradSelf());
             }
         }
         return *this;
@@ -460,15 +464,7 @@ class Tensor {
           _storage(std::move(other._storage)),
           _lazy(std::move(other._lazy)),
           _shape(std::move(other._shape)) {
-        initAutogradSelf();
-        // [Fix 2026-09-10 §4.95 P1-03] move 后原地 rebind _node 的弱引用:
-        // initAutogradSelf() 用 this 重建了 _self 控制块, 而 move 来的 _node 内
-        // weak_ptr 仍绑旧块(旧块引用归零 → lock() 失败 → 梯度静默丢失)。
-        // 注意不能替换节点: _node 可能是中间节点(SumNode 等), 替换成
-        // GradAccumulator 会截断梯度链(§4.95 P1-03 修正)。
-        if (_autograd_meta._node) {
-            rebindAutogradNode(_autograd_meta._node, _autograd_meta._self);
-        }
+        resetAutogradSelf();
         other.tensor_id_ = 0;
         other._shape.clear();
         other._strides.clear();
@@ -492,12 +488,7 @@ class Tensor {
             _storage          = std::move(other._storage);
             _lazy             = std::move(other._lazy);
             _autograd_meta    = std::move(other._autograd_meta);
-            initAutogradSelf();
-            // [Fix 2026-09-10 §4.95 P1-03] 同 move 构造: rebind 而非替换(见上)
-            if (_autograd_meta._node) {
-                rebindAutogradNode(_autograd_meta._node, _autograd_meta._self);
-            }
-
+            resetAutogradSelf();
             other.tensor_id_ = 0;
             other._shape.clear();
             other._strides.clear();
@@ -1595,7 +1586,7 @@ class Tensor {
     [[nodiscard]] std::shared_ptr<Node> getRelatedNode() const ;
     void setRelatedNode(std::shared_ptr<Node> ptr) const;
 
-    [[nodiscard]] std::weak_ptr<Tensor> getWeakPtr() const { return _autograd_meta._self; }
+    [[nodiscard]] std::weak_ptr<Tensor> getWeakPtr() const { return autogradSelf(); }
 
 
     Tensor view(std::initializer_list<size_t> shape) const;

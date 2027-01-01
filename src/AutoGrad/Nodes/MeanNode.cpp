@@ -41,6 +41,6 @@ std::vector<GradPack> MeanNode::backward(const std::vector<Tensor>& downStreamGr
     Tensor grad_input(ShapeTag{}, input.sizes(), input.dtype(), input.device());
     fill_f32(grad_input.data_write<float>(), input.numel(), g);
 
-    ret.push_back(GradPack{_upStreamNodes[0], std::vector({grad_input}), 0});
+    ret.push_back(GradPack::single(_upStreamNodes[0], std::move(grad_input), 0));
     return ret;
 }
