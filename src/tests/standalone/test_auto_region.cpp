@@ -2,11 +2,13 @@
 #include "AutoGrad.h"
 #include "C3/C3Cleanup.h"
 #include "C3/C3RuntimeStats.h"
+#include <cmath>
 #include <cstdio>
 #include <stdexcept>
 #include <chrono>
 #include <thread>
 #include <string_view>
+#include <vector>
 using namespace ct;
 static void require(bool ok){if(!ok)throw std::runtime_error("region parity");}
 static Tensor make(std::vector<size_t> shape,float v) {
