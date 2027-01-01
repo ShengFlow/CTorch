@@ -2,6 +2,7 @@
 #include "AutoGrad.h"
 #include "C3/C3Cleanup.h"
 #include "C3/C3RuntimeStats.h"
+#include <cinttypes>
 #include <cmath>
 #include <cstdio>
 #include <stdexcept>
@@ -35,7 +36,7 @@ template<class F> static void hot(const char* name,F fn){
         if(std::chrono::steady_clock::now()-start>std::chrono::seconds(20))break;
     } while(c3::runtime::snapshot().region_dispatches<before.region_dispatches+10);
     auto after=c3::runtime::snapshot();
-    printf("%s iterations=%d compiled=%llu epilogue=%llu ew=%llu\n",name,i,
+    printf("%s iterations=%d compiled=%" PRIu64 " epilogue=%" PRIu64 " ew=%" PRIu64 "\n",name,i,
       after.region_dispatches-before.region_dispatches,after.epilogues-before.epilogues,
       after.ew_chains-before.ew_chains);fflush(stdout);
     require(after.region_dispatches>=before.region_dispatches+10);

@@ -3,6 +3,7 @@
 #include "C3/C3Cleanup.h"
 #include "C3/C3RuntimeStats.h"
 #include <barrier>
+#include <cinttypes>
 #include <thread>
 #include <string>
 #include <cstdio>
@@ -74,7 +75,8 @@ int scenario(std::string mode) {
         } else if(mode!="tier2") return 5;
     }
     auto s=runtime::snapshot();
-    printf("EXIT %s requests=%llu tier1=%llu tier2_started=%llu tier2_done=%llu upgrade=%d failed=%llu\n",
+    printf("EXIT %s requests=%" PRIu64 " tier1=%" PRIu64 " tier2_started=%" PRIu64
+           " tier2_done=%" PRIu64 " upgrade=%d failed=%" PRIu64 "\n",
         mode.c_str(),s.compile_requests,s.tier1_completed,s.tier2_started,s.tier2_completed,
         int(upgrading.load()),s.compile_failed);
     fflush(stdout);
@@ -85,7 +87,8 @@ int main(int argc,char** argv) {
     if(argc!=2) return 1;
     int rc=scenario(argv[1]);
     auto s=runtime::snapshot();
-    printf("DRAIN generated=%llu failures=%llu installs=%llu\n",s.generated_kernels,s.compile_failed,s.hot_swaps);
+    printf("DRAIN generated=%" PRIu64 " failures=%" PRIu64 " installs=%" PRIu64 "\n",
+           s.generated_kernels,s.compile_failed,s.hot_swaps);
     if(s.generated_kernels+s.compile_failed!=s.compile_requests || s.timeouts) return 6;
     if(std::string(argv[1])=="swap" && s.hot_swaps!=2) return 7;
     return rc;
